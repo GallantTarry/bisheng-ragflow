@@ -13,6 +13,7 @@ from bisheng.core.vectorstore.multi_retriever import MultiRetriever
 from bisheng.knowledge.domain.knowledge_rag import KnowledgeRag
 from bisheng.knowledge.domain.models.knowledge import Knowledge, MetadataFieldType
 from bisheng.knowledge.domain.models.knowledge_file import KnowledgeFileDao
+from bisheng.knowledge.rag.ragflow_client import RAGFlowClient, is_ragflow_enabled
 from bisheng.knowledge.rag.version_filter import build_primary_only_filter
 from bisheng.llm.domain import LLMService
 from bisheng.tool.domain.langchain.knowledge import KnowledgeRetrieverTool
@@ -236,6 +237,7 @@ class RagUtils(BaseNode):
         self._rerank_model = None
         self._knowledge_retriever_tool = None
         self._temp_source_by_document_id: dict[str, str] = {}
+        self._ragflow_dataset_ids: list[str] | None = None
 
     def _run(self, unique_id: str) -> dict[str, Any]:
         raise NotImplementedError()
@@ -296,7 +298,56 @@ class RagUtils(BaseNode):
                     mapping[str(document_id)] = source_url
         return mapping
 
+    def _resolve_ragflow_dataset_ids(self) -> list[str]:
+        """校验毕昇权限后，将有权限的 knowledge_id 映射为内网 RAGFlow 的 dataset_id"""
+        if not is_ragflow_enabled() or self._knowledge_type not in ("knowledge", "space"):
+            return []
+        if not self._knowledge_value:
+            return []
+        from bisheng.knowledge.domain.services.workflow_knowledge_authorization import authorized_knowledge_ids
+
+        allowed_ids = authorized_knowledge_ids(
+            identity_user_id=self.user_id if self._knowledge_auth else self.flow_user_id,
+            tenant_id=self.tenant_id,
+            knowledge_ids=self._knowledge_value,
+            check_permission=self._knowledge_auth,
+        )
+        if not allowed_ids:
+            return []
+        return RAGFlowClient.map_knowledge_ids(allowed_ids)
+
+    def _retrieve_ragflow_question(self, question: str) -> list[Document]:
+        """调用内网 RAGFlow 检索，并按毕昇节点的 max_chunk_size 截断返回"""
+        total_weight = self._vector_weight + self._keyword_weight
+        vector_weight = (self._vector_weight / total_weight) if total_weight > 0 else 0.3
+
+        hits = RAGFlowClient().retrieve_sync(
+            question=question,
+            dataset_ids=self._ragflow_dataset_ids or [],
+            top_k=1024,
+            page_size=20,
+            similarity_threshold=0.2,
+            vector_similarity_weight=vector_weight,
+        )
+        selected: list[Document] = []
+        total_len = 0
+        for idx, (doc, _score) in enumerate(hits):
+            doc.metadata.setdefault("chunk_index", idx)
+            doc.metadata.setdefault("file_id", doc.metadata.get("document_id", ""))
+            content_len = len(doc.page_content or "")
+            if selected and total_len + content_len > self._max_chunk_size:
+                break
+            selected.append(doc)
+            total_len += content_len
+        return selected
+
     def retrieve_question(self, question: str) -> list[Document]:
+        if is_ragflow_enabled() and self._knowledge_type in ("knowledge", "space"):
+            if self._ragflow_dataset_ids is None:
+                self._ragflow_dataset_ids = self._resolve_ragflow_dataset_ids()
+            if self._ragflow_dataset_ids:
+                return self._retrieve_ragflow_question(question)
+
         # F041: knowledge spaces go through the F029 view_file-filtered path.
         if self._knowledge_type == "space":
             return self._retrieve_space_question(question)
@@ -353,6 +404,12 @@ class RagUtils(BaseNode):
         )
 
     def init_multi_retriever(self):
+        if is_ragflow_enabled() and self._knowledge_type in ("knowledge", "space"):
+            self._ragflow_dataset_ids = self._resolve_ragflow_dataset_ids()
+            if self._ragflow_dataset_ids:
+                logger.info(f"RagUtils routed to RAGFlow datasets: {self._ragflow_dataset_ids}")
+                return
+
         if self._knowledge_type == "knowledge":
             from bisheng.utils.async_utils import run_async_safe
 
