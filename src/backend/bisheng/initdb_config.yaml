@@ -1,0 +1,292 @@
+knowledges: # 知识库相关配置
+  loader_provider: "etl4lm" # 文档解析模型提供商，支持etl4lm、mineru、mineru_v4、paddle_ocr、minicpm_ocr，默认为etl4lm
+  etl4lm:
+    # 文档解析模型服务配置，包括OCR、版式分析、表格识别、公式识别等
+    url: ""  # http://192.168.106.12:8180/v1/etl4llm/predict
+    timeout: 600
+    # OCR SDK服务地址，默认为空则使用ETL4LM自带的轻量OCR模型（速度快，对于困难场景效果一般），若填写OCR SDK服务地址则使用高精度的OCR模型。
+    ocr_sdk_url: ""
+    # 额外的 ETL4LM JSON 请求字段；同名字段覆盖 Loader 默认值。
+    request_kwargs: {}
+  mineru:
+    # 文档地址 https://opendatalab.github.io/MinerU/zh/reference/output_files/#_15
+    url: "http://192.168.106.20:8033/file_parse"
+    timeout: 60
+    headers:
+      x-api-key: "11"
+    request_kwargs:
+      backend: "pipeline"
+  mineru_v4:
+    # V1 API root; keep empty until the administrator explicitly selects mineru_v4.
+    api_url: ""
+    api_key_env: "MINERU_V4_API_KEY"
+    tier: "standard"
+    ocr_mode: "auto"
+    request_kwargs: {}
+    connect_timeout_seconds: 10
+    request_timeout_seconds: 60
+    transfer_timeout_seconds: 300
+    job_timeout_seconds: 1800
+    poll_interval_seconds: 3
+  paddle_ocr:
+    # 文档地址 https://ai.baidu.com/ai-doc/AISTUDIO/Cmkz2m0ma
+    url: "https://xxx.aistudio-app.com/layout-parsing"
+    auth_token: ''
+    timeout: 60
+    # 瞬时拥塞（如队列已满、限流、503）采用指数退避重试
+    max_retries: 3
+    retry_backoff: 1
+    headers:
+      x-api-key: "11"
+    request_kwargs:
+      useChartRecognition: false
+  minicpm_ocr:
+    # MiniCPM-OCR 1.3B，通过 OpenAI 兼容端点提供服务（vLLM / SGLang / llama.cpp 等）
+    # 示例: vllm serve openbmb/MiniCPM-OCR-1.0 --served-model-name minicpm-ocr
+    base_url: ""  # http://127.0.0.1:8000/v1
+    model: "minicpm-ocr"
+    api_key: ""
+    prompt: "Text Recognition:"  # 可选 Table Recognition: / Formula Recognition:
+    timeout: 120
+    # 瞬时拥塞（限流、5xx、连接失败）采用指数退避重试
+    max_retries: 3
+    retry_backoff: 1
+    concurrency: 4  # 每页一次请求，按页并发
+    dpi: 200  # PDF 逐页渲染分辨率
+    max_tokens: 4096
+    temperature: 0
+    # 请求级多模态处理参数，默认不发送：vLLM 需启动时加 --trust-request-mm-kwargs 才接受，
+    # 官方部署已在服务端固定 --mm-processor-kwargs '{"downsample_mode":"4x"}'
+    mm_processor_kwargs: null
+    # 额外的 chat/completions 请求字段，例如 {"chat_template_kwargs": {"enable_thinking": false}}
+    request_kwargs: {}
+    headers: {}
+  version_management:
+    enabled: false
+    simhash_similarity_threshold: 0.85
+
+llm_request:
+  # 控制技能 LLM 组件模型访问的超时配置, 以下是默认值
+  request_timeout: 600
+  max_retries: 1
+
+default_operator:
+  # 免登录链接的执行身份。访客没有账号，平台以这里配置的用户身份执行他们的请求。
+  # 重要：这个账号的权限范围 = 访客能触达的范围。它是超级管理员，访客就拥有超级管理员的视野。
+  # 请配置一个只被授予了「这些应用确实该用到的资源」的普通账号。
+  user: 1
+  # 全平台免登录链接总开关。关闭后所有免登录链接立即不可访问。
+  enable_guest_access: true
+
+# 新建部门业务 ID 的前缀，默认生成 BS@<随机串>。
+dept_id_prefix: "BS"
+
+# OnlyOffice 编辑器签名密钥，默认空；启用签名时须与文档服务的密钥一致。
+office_jwt_secret: ""
+
+# 密码安全相关配置
+password_conf:
+  # 密码超过X天必须进行修改, 登录提示重新修改密码。大于0策略才生效
+  password_valid_period: 200
+  # 登录错误时间窗口,单位分钟。在错误时间窗口内超过最大错误次数会封禁用户，password_valid_period和login_error_time_window都大于0才生效
+  login_error_time_window: 5
+  # 最大错误次数，超过后会封禁用户，大于0时生效
+  max_error_times: 0
+
+system_login_method:
+  # 商业版标志由环境变量 BISHENG_PRO / BISHENG_DASHBOARD_PRO 决定，
+  # 未设置或不为 true 时默认为 false，不在系统配置中填写。
+  # 是否允许多点登录
+  allow_multi_login: true
+  # sso系统登录配置（毕昇商业扩展套件功能，开源版无需配置）
+  gateway_login: false # 是否开启sso登录
+  admin_username: admin # 从 SSO/LDAP 注册的管理员用户名
+
+# 登陆页面是否需要输入验证码，可设置为True或False
+use_captcha: True
+
+# 会话窗口底部提示文案
+dialog_tips:
+  "内容由AI生成，仅供参考！"
+
+env:
+  # 聊天窗口快捷搜索功能使用的搜索引擎，默认为百度，可以配置为内部文档搜索
+  # dialog_quick_search: http://www.baidu.com/s?wd=
+  # 当用户的环境前面的网关，不能在同一个端口上既有http又有socket时，需要这个配置，将两个请求区分开，默认可以不用
+  # websocket_url: 192.168.106.120:3003
+  office_url: http://IP:8701 # onlyoffice 组件地址，需要浏览器能直接访问
+  # 是否展示前端界面上的github和帮助链接
+  show_github_and_help: true
+  # 是否开启注册
+  enable_registration: true
+  # 前端上传文件的最大限制，单位MB
+  uploaded_files_maximum_size: 50
+  # 知识库/知识空间音视频上传最大限制，单位MB（其余文件仍用 uploaded_files_maximum_size）
+  uploaded_media_maximum_size: 1024
+  # 是否开启音视频上传（工作流 / 工作台 / 知识库统一开关，默认开启）
+  enable_media_upload: true
+  # 工作台「无菜单权限」占位页（/menu-unavailable）展示的纯文案，可在系统配置中修改；不配置则使用前端默认文案
+  workbench_menu_unavailable_message: "暂无使用过的应用，可以前往应用广场探索更多应用"
+
+workflow:
+  # 节点运行最大步数
+  max_steps: 50
+  # 等待用户输入的超时时间，单位分钟
+  timeout: 5
+  # 首次打开已结束的独立工作流会话时是否自动重新运行（全局开关，默认关闭）
+  auto_rerun_on_open: false
+  # 是否允许工作流运行「代码节点」。默认关闭，不配置也视为关闭。
+  #
+  # 代码节点按设计会执行用户填写的 Python 代码。当前版本尚未提供执行沙箱，
+  # 代码以后端进程的权限直接运行，可以读取服务器文件、环境变量（含数据库与
+  # 对象存储凭证）以及访问内网。
+  #
+  # 因此开启后：所有能创建或编辑工作流的用户，都等同于拥有这台服务器的命令
+  # 执行权限。这与他们在毕昇里的角色无关，也与是否部署在内网无关。
+  # 仅在「所有能创建应用的人都可信」的环境下开启。
+  #
+  # 执行沙箱正在开发中，届时本开关将不再是唯一防线。
+  code_node_enabled: false
+
+# 日常聊天（Agent 模式）相关配置
+daily_chat:
+  # Agent function-calling 循环最大迭代次数（LangGraph recursion_limit）。
+  # 默认 50；配置缺失 / 类型错误 / <= 0 时也使用 50。
+  agent_max_iterations: 50
+  # 送入模型的历史消息合计 token 上限；超出会从最旧一条开始丢弃，直到总量不超过。
+  # 需要按目标模型的 context window 调整：
+  #   - 200k 长上下文模型（GPT-5.1 / Claude 4.x）：可放大到 20000~30000
+  #   - 32k context 模型（GPT-4 Turbo 等）：建议 6000~10000
+  #   - 8k context 小模型：建议 2000~4000
+  # 默认 8000；配置缺失 / 类型错误 / <= 0 时也使用 8000。
+  history_max_tokens: 8000
+
+# 灵思任务是否需要邀请码，默认关闭。
+linsight_invitation_code: false
+
+# 灵思模块相关配置
+linsight:
+  # 短引用句柄：true 使用 [Sn]，false 使用原始引用 ID。
+  citation_handles_enabled: true
+  # 默认继承部署文件 linsight_conf.debug；按需取消注释后覆盖为系统配置值。
+  # debug: false
+  # 单个任务最大执行步骤数（LangGraph recursion_limit），防止死循环。
+  # ⚠️ 这里的“步骤”是 LangGraph super-step，不是模型轮次：一轮模型调用约消耗 4 个 super-step
+  #   （model → 工具循环熔断器 after_model → TodoList after_model → tools）。
+  #   另外「只产出 write_todos」的空转轮会退还预算（每个预算桶最多退 10 轮），
+  #   所以实际模型调用可能超过 max_model_turns，保险丝要留出这部分余量：
+  #   (600 + 10) × 4 + 20 = 2460，取 2500 留头。
+  #   它是跑飞时的保险丝，真正的业务上限请调 max_model_turns。
+  #   若本值低于所需，后端会自动抬高并打 warning 日志。
+  max_steps: 2500
+  # 主图轮次预算：一次任务运行最多允许多少次模型调用，到顶前会提示模型收尾（软着陆）。
+  # ask_user 打断恢复后重新计数（中间件随 agent 重建）。
+  # 115 对真实的投标类任务远远不够：一次「9 份 PDF / 833 页 / 109 项参数逐项提取」的
+  # 任务在 115 轮处只走完计划的前 3 步（页级索引与项目结构核实），一项参数都没提取就
+  # 被迫收尾；而同类任务的工作量还会再翻一倍，故按最重的场景给到 600。
+  # ⚠️ 代价是跑飞时烧得更久（最坏约 2460 个 super-step）：超大任务仍建议拆成多次，
+  #    单次任务还受 checkpoint 写放大与上下文长度制约，堆高预算先撞到的往往是这两个。
+  max_model_turns: 600
+  # 子代理（researcher）轮次预算。⚠️ 按「每次 task 调用」独立计数，不是整次任务共享：
+  # 主图并行委派 2 个子代理时，每个各得完整一份，互不抢额度。
+  # 120：逐项提取/交叉校验这类重活由子代理承担，30 轮往往只够读完材料；与主图同比例放宽。
+  max_model_turns_subagent: 120
+  # 距离预算耗尽还剩多少轮时开始提示模型收尾；最后 2 轮只保留写文件/导出工具，
+  # 归零时不再提供任何工具，模型只能输出文本，图正常结束
+  soft_landing_turns: 8
+  # 连续同类工具失败达到软阈值时提示模型调整，达到硬阈值时终止任务并收尾。
+  tool_failure_soft_limit: 3
+  tool_failure_hard_limit: 8
+  # 连续重复完全相同的成功工具调用达到软阈值时提示，达到硬阈值时终止。
+  # 设为 0 可分别关闭对应阈值。
+  tool_repeat_soft_limit: 3
+  tool_repeat_hard_limit: 8
+  # 模型工具参数被截断时，允许重新生成的次数。
+  truncation_retry_limit: 2
+  # 灵思任务执行过程中模型调用重试次数
+  retry_num: 3
+  # 灵思任务执行过程中模型调用重试间隔时间（秒）
+  retry_sleep: 5
+  # 内容过滤或瞬时错误重试耗尽后，允许跳过模型调用步骤的最大次数。
+  max_degrade: 3
+  # 技能文件（.md / .zip / .skill）上传体积上限，单位 MB。改这里即可，前后端都读它。
+  skill_upload_max_size_mb: 200
+  # 技能包解压后全部文件的总大小上限，单位 MB。实际生效值不低于上面的上传上限，
+  # 也不超过 1024（每个选用该技能的任务启动时都会把整包拷进任务工作区，调大会拖慢任务启动）。
+  skill_unpacked_max_size_mb: 500
+  # 灵思模型默认温度
+  default_temperature: 0
+  # waiting_list_url 未配置时默认 null；字段类型为 str，保持省略，按需填写链接。
+  # waiting_list_url: "https://example.com/waiting-list"
+  # 技能包本地缓存目录，空值表示进程缓存目录下的 linsight_skills。
+  # 对象存储为唯一事实来源，该目录可清理，不应指向共享卷。
+  skills_cache_dir: ""
+  # 历史技能迁移／恢复脚本使用的旧本地目录，运行时不读取。
+  # skills_root: "data/linsight_skills"
+
+# 旧版默认模型 getter 的系统配置入口；默认 {}，当前未发现业务调用，保持注释。
+# default_llm: {}
+# 旧聊天客户端读取的兼容系统配置，默认 {}，当前未消费其字段，保持注释。
+# gpts: {}
+
+# 首钢模块可选系统配置。prefix 默认为 null，填写非空前缀后启用文件编码。
+# 其余两项为预留字段，不参与文件编码流程；按需整体取消注释。
+# shougang:
+#   prefix: null
+#   deployment_label: null
+#   portal_admin_url: null
+
+information_conf:
+  # 情报订阅服务的接口地址
+  base_url: ""
+  # 情报订阅服务的api_key
+  api_key: ""
+  kwargs: # 发送给情报订阅服务额外参数
+    timeout: 3600  # 请求情报订阅服务的超时时间，单位秒
+  information_initial_article_limit: 36
+  information_sync_jitter_seconds: 600
+  information_subscription_auto_unsubscribe_enabled: true
+  information_knowledge_delivery_enabled: true
+  information_business_timezone: Asia/Shanghai
+
+# 中粮 E+ 站内信转发的系统配置默认值。按需整体取消注释。
+# 此块非空时优先于部署配置；保留注释可继续使用已有部署配置的回退值。
+# in_app_message_forwarding:
+#   cofco:
+#     enabled: false
+#     api_base: ""  # E+ API 基地址
+#     app_id: ""  # E+ 应用 ID
+#     secret: ""  # E+ 应用密钥
+#     agentid: null
+#     timeout_seconds: 5.0
+#     bisheng_inbox_url: ""  # 毕昇站内信入口地址
+#     enable_duplicate_check: 0
+#     duplicate_check_interval: 1800  # 去重窗口（秒）
+#     user_sources: [cofco_eplus, wecom]
+
+mcp:
+  # 兼容字段，校验器强制为 false，不能启用 STDIO MCP。
+  enable_stdio: false
+
+knowledge_space:
+  # 知识空间左侧目录树展示开关（仅前端读取，后端 API 不变）
+  # 默认 true；中粮场内部署改为 false 走原 Tab 布局
+  tree_structured_directory_display: true
+
+memory:
+  # F132 长期记忆的部署级参数。缺键时代码里有同值的默认值，这里只起说明作用。
+  # 常驻记忆条数与字数上限（未经评测校准）
+  resident_max_items: 60
+  resident_max_chars: 6000
+  # 深度研究任务开始时带入的经验类条目上限
+  experience_max_items: 20
+  experience_max_chars: 2000
+  # 会话安静多久后整理（分钟，默认 8 小时）与扫描周期（分钟）
+  quiet_minutes: 480
+  scan_interval_minutes: 5
+  # 整理锁的存活时间（分钟）
+  lock_ttl_minutes: 10
+  # 取不到用户时区时使用的默认时区
+  default_timezone: Asia/Shanghai
+  # 自动整理总开关；关闭后不再投整理任务，不影响显式写入与读取
+  auto_consolidation_enabled: true

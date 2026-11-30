@@ -1,0 +1,3 @@
+{{- if not .Values.admission.managedByParent -}}
+{{ include "runtime.admission" (list . (required "admission.caBundle is required for standalone runtime" .Values.admission.caBundle)) }}
+{{- end -}}

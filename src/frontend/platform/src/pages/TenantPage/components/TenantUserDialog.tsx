@@ -1,0 +1,180 @@
+import { resolveUserAvatarUrl } from '@bisheng/identity';
+import { Pagination, Button, SearchInput, Tag, UserAvatar, notification } from '@bisheng/ui';
+import { useSubjectTable } from "@/components/bs-comp/selectComponent/useSubjectTable";
+import { SubjectSearchStatus } from "@/components/bs-comp/selectComponent/SubjectSearchStatus";
+import { bsConfirm } from "@/components/bs-ui/alertDialog/useConfirm";
+
+
+import { usePaginationLocale } from "@/hooks/usePaginationLocale";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/bs-ui/table";
+
+import {
+  getTenantUsersApi,
+  grantTenantAdminApi,
+  listTenantAdminsApi,
+  revokeTenantAdminApi,
+} from "@/controllers/API/tenant";
+import { showApiError } from "@/controllers/request";
+import type { Tenant, TenantUser } from "@/types/api/tenant";
+import { displayTenantName } from "@/utils/tenantDisplayName";
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+interface Props {
+  tenant: Tenant;
+  onClose: () => void;
+}
+
+// Root tenant rejects admin grants/revokes server-side (errcode 19204).
+// Hide the buttons in the UI to avoid surfacing an error path.
+const isRootTenant = (tenant: Tenant) => tenant.id === 1;
+
+export function TenantUserDialog({ tenant, onClose }: Props) {
+  const { t } = useTranslation("bs");
+  const paginationLocale = usePaginationLocale();
+  const [adminIds, setAdminIds] = useState<Set<number>>(new Set());
+  const rootTenant = isRootTenant(tenant);
+
+  const {
+    page,
+    pageSize,
+    data: users,
+    total,
+    setPage,
+    subjectSearch,
+  } = useSubjectTable<TenantUser>({ pageSize: 10 }, (param, signal) =>
+    getTenantUsersApi(
+      tenant.id,
+      {
+        page: param.page,
+        page_size: param.pageSize,
+        keyword: param.keyword,
+      },
+      { signal },
+    ),
+  );
+
+  const reloadAdmins = useCallback(() => {
+    if (rootTenant) return;
+    listTenantAdminsApi(tenant.id)
+      .then((res) => setAdminIds(new Set(res?.user_ids || [])))
+      .catch(showApiError);
+  }, [rootTenant, tenant.id]);
+
+  useEffect(() => {
+    reloadAdmins();
+  }, [reloadAdmins]);
+
+  const handlePromoteAdmin = (userId: number) => {
+    grantTenantAdminApi(tenant.id, userId).then(() => {
+        notification.open({ type: "success", title: String(t("updateSuccess") ?? ''), description: "" });
+        reloadAdmins();
+      }).catch(showApiError);
+  };
+
+  const handleRevokeAdmin = (userId: number) => {
+    bsConfirm({
+      title: t("tenant.revokeAdmin"),
+      desc: t("tenant.confirmRevokeAdmin"),
+      onOk: (next: () => void) => {
+        return revokeTenantAdminApi(tenant.id, userId).then(() => {
+            notification.open({ type: "success", title: String(t("updateSuccess") ?? ''), description: "" });
+            reloadAdmins();
+            next();
+          });
+      },
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="tenant-users-title"
+        className="bg-background rounded-lg p-6 w-[680px] max-h-[80vh] flex flex-col shadow-lg"
+      >
+        <h3 id="tenant-users-title" className="text-lg font-semibold mb-4">
+          {t("tenant.users")} - {displayTenantName(tenant.tenant_name)}
+        </h3>
+
+        {/* Search */}
+        <div className="mb-4">
+          <SearchInput placeholder={t("subjectSearch.userPlaceholder")} {...subjectSearch.inputProps} />
+        </div>
+
+        <SubjectSearchStatus
+          tooLong={subjectSearch.tooLong}
+          failed={subjectSearch.failed}
+          loading={subjectSearch.loading}
+          empty={!users.length}
+          onRetry={subjectSearch.retry}
+        />
+        {/* User List */}
+        <div className="flex-1 overflow-y-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("system.username")}</TableHead>
+                <TableHead>{t("tenant.userIdColumn")}</TableHead>
+                <TableHead>{t("tenant.lastAccess")}</TableHead>
+                <TableHead className="text-right">{t("tenant.actions")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {users.map((user) => {
+                const isAdmin = adminIds.has(user.user_id);
+                return (
+                  <TableRow key={user.user_id}>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <UserAvatar className="size-6" fallbackClassName="text-xs" name={user.user_name}
+                          src={resolveUserAvatarUrl(user.avatar, __APP_ENV__.BASE_URL)} />
+                        <span>{user.user_name}</span>
+                        {isAdmin && (
+                          <Tag size="small" className="ml-1 shrink-0 whitespace-nowrap">
+                            {t("tenant.adminBadge")}
+                          </Tag>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">{user.external_id || "-"}</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {user.join_time ? user.join_time.replace("T", " ").slice(0, 19) : "-"}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="flex justify-end gap-3">
+                        {!rootTenant &&
+                          (isAdmin ? (
+                            <Button type="button" size="small" variant="link" onClick={() => handleRevokeAdmin(user.user_id)}>
+                              {t("tenant.revokeAdmin")}
+                            </Button>
+                          ) : (
+                            <Button type="button" size="small" variant="link" onClick={() => handlePromoteAdmin(user.user_id)}>
+                              {t("tenant.promoteAdmin")}
+                            </Button>
+                          ))}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+
+        <div className="flex items-center justify-between mt-4">
+          <Pagination locale={paginationLocale} size="small" simple
+            current={page}
+            pageSize={pageSize}
+            total={total}
+            onChange={(newPage: number) => setPage(newPage)}
+          />
+          <Button variant="outlined" onClick={onClose} color="default">
+            {t("close")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

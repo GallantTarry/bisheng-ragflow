@@ -1,0 +1,359 @@
+// @ts-strict-ignore
+import { Button, Input, Textarea, toast } from '@bisheng/ui';
+import { bsConfirm } from "@/components/bs-ui/alertDialog/useConfirm";
+
+import { Dialog,DialogContent,DialogHeader,DialogTitle } from "@/components/bs-ui/dialog";
+
+import { Sheet,SheetContent,SheetFooter,SheetHeader,SheetTitle } from "@/components/bs-ui/sheet";
+import { Table,TableBody,TableCell,TableHead,TableHeader,TableRow } from "@/components/bs-ui/table";
+
+import { createTool,deleteTool,downloadToolSchema,testSavedToolApi,testToolApi,updateTool } from "@/controllers/API/tools";
+import { showApiError } from "@/controllers/request";
+import { OpenApiAuthentication } from "./OpenApiAuthentication";
+import { forwardRef,useEffect,useImperativeHandle,useRef,useState } from "react";
+import { useTranslation } from "react-i18next";
+import { formData } from "./toolSchemaExamples";
+import { OpenApiSchemaInput } from "./OpenApiSchemaInput";
+import type { OpenApiSchemaSource } from "@/controllers/API/tools";
+
+const MASKED_API_KEY = '********';
+
+interface TestDialogProps {
+    tool: any;
+    formState: any;
+}
+export const TestDialog = forwardRef<{
+    open: (item, tool, formState) => void
+}, TestDialogProps>((props: any, ref) => {
+    const { t } = useTranslation()
+    const [testShow, setTestShow] = useState(false)
+    const [apiData, setApiData] = useState<any>({})
+    const toolRef = useRef<any>({})
+    const formRef = useRef<{
+        values: Record<string, string>;
+        rules: Record<string, boolean>;
+        state?: any;
+    }>({ values: {}, rules: {} });
+    useImperativeHandle(ref, () => ({
+        open: (item, tool, formState) => {
+            toolRef.current = tool
+            formRef.current.state = formState
+            setResult('')
+            setApiData(item)
+            setTestShow(true)
+            // fill form
+            item.api_params.forEach(param => {
+                formRef.current.values[param.name] = ''
+                formRef.current.rules[param.name] = param.required
+            });
+        }
+    }))
+    // reset
+    useEffect(() => {
+        if (!testShow) {
+            formRef.current.values = {}
+            formRef.current.rules = {}
+        }
+    }, [testShow])
+
+    const [loading, setLoading] = useState(false)
+    const [result, setResult] = useState('')
+    const handleTest = async () => {
+        // validation
+        const errors = []
+        Object.keys(formRef.current.values).forEach(key => {
+            if (formRef.current.rules[key] && formRef.current.values[key] === '') {
+                errors.push(key + t('report.isRequired'))
+            }
+        })
+        if (errors.length > 0) {
+            return toast.show({ type: 'warning', message: errors.filter(Boolean).join('\n') })
+        }
+        const tool = toolRef.current
+        const { server_host, children, parameter_name } = tool
+        const { apiKey, apiLocation, authMethod, authType, parameter, schemaContent } = formRef.current.state
+        const usesSavedKey = authMethod === 'apikey' && apiKey === MASKED_API_KEY
+        if (usesSavedKey && (
+            !tool.id || !apiData.id || schemaContent !== tool.openapi_schema || tool.auth_method !== 1
+            || authType !== tool.auth_type
+            || (apiLocation || 'query') !== (tool.api_location || 'query')
+            || (parameter || '') !== (parameter_name || '')
+        )) {
+            return toast.show({ type: 'warning', message: t('test.enterKeyForChangedConfiguration') })
+        }
+        setLoading(true)
+        // Leave unfilled parameters out of the request so the API applies its own defaults;
+        // sending "" breaks typed fields (e.g. an integer `count`) and length-checked strings.
+        const requestParams = Object.fromEntries(
+            Object.entries(formRef.current.values).filter(([, value]) => value !== '')
+        )
+        const request = usesSavedKey ? testSavedToolApi(tool.id, apiData.id, requestParams) : testToolApi({
+            server_host,
+            extra: children.find(el => el.name === apiData.name).extra,
+            auth_method: authMethod === 'apikey' ? 1 : 0,
+            auth_type: authType,
+            api_key: authMethod === 'apikey' ? apiKey : '',
+            request_params: requestParams,
+            api_location: apiLocation || 'query',
+            parameter_name: parameter || parameter_name
+        })
+        await request.then(setResult).catch(showApiError).finally(() => setLoading(false))
+    }
+    return <Dialog open={testShow} onOpenChange={setTestShow}>
+        <DialogContent className="sm:max-w-[625px]">
+            <DialogHeader>
+                <DialogTitle>{apiData.name}</DialogTitle>
+            </DialogHeader>
+            {testShow && <div className="flex flex-col gap-8 py-6">
+                <div className="max-h-[600px] overflow-y-auto scrollbar-hide">
+                    <label htmlFor="name" className="bisheng-label">{t('test.parametersAndValues')}</label>
+                    <Table>
+                        <TableHeader>
+                            <TableRow>
+                                <TableHead className="w-[100px]">{t('test.parameter')}</TableHead>
+                                <TableHead >{t('test.value')}</TableHead>
+                            </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                            {
+                                apiData.api_params.map((param) =>
+                                    <TableRow key={param.id}>
+                                        <TableCell>{param.name}{param.required && <span className="text-red-500">*</span>}</TableCell>
+                                        <TableCell>
+                                            <Input onChange={(e) => {
+                                                formRef.current.values[param.name] = e.target.value;
+                                            }}></Input>
+                                        </TableCell>
+                                    </TableRow>
+                                )
+                            }
+                            {
+                                apiData.api_params.length === 0 && <TableRow>
+                                    <TableCell colSpan={2}>None</TableCell>
+                                </TableRow>
+                            }
+                        </TableBody>
+                    </Table>
+                </div>
+                <Button onClick={handleTest} disabled={loading}>{t('test.test')}</Button>
+                <div className="">
+                    <label htmlFor="desc" className="bisheng-label">{t('test.result')}</label>
+                    <Textarea id="desc" name="desc" value={result} placeholder={t('test.outResultPlaceholder')} readOnly textareaClassName={"mt-2"} />
+                </div>
+            </div>}
+        </DialogContent>
+    </Dialog>
+})
+const EditTool = forwardRef((props: any, ref) => {
+    const [editShow, setShow] = useState(false)
+    const setEditShow = (bln) => {
+        if (!bln) {
+            // init data when close
+            setFormState({ ...formData })
+            setTableData([])
+        }
+        setShow(bln)
+    }
+    const [delShow, setDelShow] = useState(false)
+    const [formState, setFormState] = useState({ ...formData });
+    const fromDataRef = useRef<any>({}) // same as formState
+    const [tableData, setTableData] = useApiTableData()
+    const [canDelete, setCanDelete] = useState(false)
+    useImperativeHandle(ref, () => ({
+        open: () => {
+            fromDataRef.current = {}
+            setEditShow(true)
+            setDelShow(false)
+        }, edit: (tool) => {
+            fromDataRef.current = tool
+            setFormState({
+                toolName: tool.name,
+                schemaContent: tool.openapi_schema,
+                authType: tool.auth_type,
+                apiKey: tool.api_key,
+                authMethod: tool.auth_method === 1 ? 'apikey' : 'none',
+                customHeader: "",
+                apiLocation: tool.api_location || "query",
+                parameter: tool.parameter_name || ""
+            })
+            setCanDelete(tool.delete)
+            setEditShow(true)
+            setDelShow(true)
+            setTableData(tool.children)
+        }
+    }));
+    const handleInputChange = (e) => {
+        const { name, value } = e.target;
+        setFormState(prevState => ({
+            ...prevState,
+            [name]: value
+        }));
+    };
+    const handleImportSchema = async (source: OpenApiSchemaSource) => {
+        const res = await downloadToolSchema(source);
+        if (!res) return;
+        fromDataRef.current = { ...res, id: fromDataRef.current.id };
+        setFormState(prevState => ({
+            ...prevState,
+            schemaContent: res.openapi_schema,
+            authMethod: res.auth_method === 1 ? 'apikey' : 'none',
+            authType: res.auth_type,
+            apiLocation: res.api_location,
+            parameter: res.parameter_name
+        }));
+        setTableData(res.children);
+    };
+
+    const [saveLoading, setSaveLoading] = useState(false)
+    // save api
+    const handleSave = () => {
+        if (saveLoading) return
+        const errors = [];
+        if (!formState.toolName) {
+            errors.push(t('tools.toolNameCannotBeEmpty'));
+        }
+        if (!formState.schemaContent) {
+            errors.push(t('tools.schemaCannotBeEmpty'));
+        }
+        if (formState.authMethod === "apikey") {
+            if (!formState.apiKey?.trim()) {
+                errors.push(t('tools.apiKeyCannotBeEmpty'));
+            } else if (formState.apiKey.length > 1000) {
+                errors.push(t('tools.apiKeyMaxLengthExceeded'));
+            }
+            if (formState.authType === 'custom') {
+                if (!formState.parameter) {
+                    errors.push(t('tools.parameterNameCannotBeEmpty'));
+                } else if (formState.parameter.length > 1000) {
+                    errors.push(t('tools.parameterNameMaxLengthExceeded'));
+                }
+            }
+        }
+        if (errors.length > 0) {
+            return toast.show({ type: "warning", message: errors.filter(Boolean).join('\n') });
+        }
+
+        const fromData = fromDataRef.current
+        // merge formState
+        const data = {
+            ...fromData,
+            api_key: formState.apiKey || fromData.api_key,
+            auth_method: formState.authMethod === 'apikey' ? 1 : 0,
+            auth_type: formState.authType,
+            name: formState.toolName,
+            openapi_schema: formState.schemaContent,
+            api_location: formState.apiLocation,
+            parameter_name: formState.parameter
+        }
+        const methodApi = delShow ? updateTool : createTool
+        setSaveLoading(true)
+        methodApi(data).then(res => {
+            if (!res) return
+            // save
+            setEditShow(false)
+            props.onReload()
+            toast.show({ type: "success", message: String(t('skills.saveSuccessful') ?? '') })
+        }).catch(showApiError).finally(() => setSaveLoading(false))
+    };
+    // del tool
+    const handleDelete = () => {
+        bsConfirm({
+            title: t('prompt'),
+            desc: t('skills.deleteSure'),
+            onOk(next) {
+                // api
+                return deleteTool(fromDataRef.current.id).then(() => {
+                    props.onReload()
+                    setEditShow(false)
+                    next()
+                })
+            }
+        })
+    }
+    // test
+    const testDialogRef = useRef(null)
+    const { t } = useTranslation()
+    return <div>
+        <Sheet open={editShow} onOpenChange={setEditShow}>
+            <SheetContent className="w-[800px] sm:max-w-[800px] p-4 bg-background-login">
+                <SheetHeader>
+                    <SheetTitle>{delShow ? t('edit') : t('create')}{t('tools.createCustomTool')}</SheetTitle>
+                </SheetHeader>
+                <div className="mt-4 overflow-y-auto h-screen pb-40">
+                    {/* name */}
+                    <label htmlFor="open" className="px-6">{t('tools.name')}</label>
+                    <div className="px-6 mb-4" >
+                        <Input id="toolName" name="toolName" placeholder={t('tools.enterToolName')} value={formState.toolName} onChange={handleInputChange} className={"mt-2"} />
+                    </div>
+                    <div className="px-6 mb-4">
+                        <OpenApiSchemaInput value={formState.schemaContent} onChange={(schemaContent) => setFormState(prev => ({ ...prev, schemaContent }))} onParse={handleImportSchema} />
+                    </div>
+                    <div className="px-6 mb-4">
+                        <OpenApiAuthentication id="tool-auth" value={formState} onChange={auth => setFormState(prev => ({ ...prev, ...auth }))} />
+                    </div>
+                    <label htmlFor="open" className="px-6">{t('tools.availableTools')}</label>
+                    <div className="px-6 mb-4" >
+                        <Table>
+                            <TableHeader>
+                                <TableRow>
+                                    <TableHead className="w-[100px]">{t('tools.name')}</TableHead>
+                                    <TableHead >{t('tools.description')}</TableHead>
+                                    <TableHead >{t('tools.method')}</TableHead>
+                                    <TableHead >{t('tools.path')}</TableHead>
+                                    <TableHead >{t('operations')}</TableHead>
+                                </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                                {
+                                    tableData.length ? tableData.map((item, index) =>
+                                        <TableRow key={index}>
+                                            <TableCell>{item.name}</TableCell>
+                                            <TableCell>{item.desc}</TableCell>
+                                            <TableCell>{item.extra.method}</TableCell>
+                                            <TableCell>{item.extra.path}</TableCell>
+                                            <TableCell>
+                                                <Button size="small" variant="outlined" className="dark:bg-[#666]" onClick={() => {
+                                                        testDialogRef.current.open(item, fromDataRef.current, formState)
+                                                    }
+                                                    } color="default">{t('test.test')}</Button>
+                                            </TableCell>
+                                        </TableRow>
+                                    ) :
+                                        <TableRow>
+                                            <TableCell colSpan={5}>{t('tools.none')}</TableCell>
+                                        </TableRow>
+                                }
+                            </TableBody>
+                        </Table>
+                    </div>
+                </div>
+                <SheetFooter className="absolute bottom-0 right-0 w-full px-6 py-4">
+                    {delShow && canDelete && (
+                        <Button size="small" variant="solid" className="absolute left-6" onClick={handleDelete} color="danger">{t('tools.delete')}</Button>
+                    )}
+                    <Button size="small" variant="outlined" onClick={() => setEditShow(false)} color="default">{t('tools.cancel')}</Button>
+                    <Button size="small" disabled={saveLoading} onClick={handleSave}>{t('tools.save')}</Button>
+                </SheetFooter>
+            </SheetContent>
+        </Sheet >
+        {/* test dialog */}
+        <TestDialog ref={testDialogRef} />
+    </div>
+})
+export default EditTool
+const useApiTableData = () => {
+    const [tableData, setTableData] = useState([])
+    const setData = (objs) => {
+        const newObjs = objs.map(obj => {
+            return {
+                ...obj,
+                extra: JSON.parse(obj.extra)
+            }
+        })
+        setTableData(newObjs)
+    }
+    return [
+        tableData,
+        setData
+    ] as const
+}

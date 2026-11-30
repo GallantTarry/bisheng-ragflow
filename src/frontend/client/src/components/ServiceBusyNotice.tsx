@@ -1,0 +1,160 @@
+/**
+ * Neutral "service busy / try again" notice for TRANSIENT, retryable model errors
+ * (rate limit / network timeout / service unavailable).
+ *
+ * Deliberately calm: an upstream throttle is the model vendor's availability
+ * hiccup, not a BiSheng fault, so it uses the app's neutral banner styling (grey,
+ * role="status") — never the red danger card reserved for genuine failures. Shared
+ * by the Linsight task-mode failure card and the daily-mode chat error bubble so
+ * both surfaces read identically.
+ */
+import { ErrorDetailDisclosure, FailureInfoDetails } from '~/components/FailureInfoDetails';
+import { parseFailureInfo } from '~/utils/failureInfo';
+import { Outlined } from 'bisheng-icons';
+import { useLocalize } from '~/hooks';
+import { Button } from '~/components/ui/Button';
+import { cn } from '~/utils';
+
+/**
+ * Animated dashboard-gauge icon (designer-supplied SVG, SMIL animation baked
+ * in): the needle sweeps back and forth — the visual for "service under
+ * load". Strokes use currentColor so the host's text color drives it.
+ */
+function BusyGaugeIcon({ size = 16, className }: { size?: number; className?: string }) {
+    return (
+        <svg
+            width={size}
+            height={size}
+            viewBox="0 0 24 24"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+            className={className}
+        >
+            <path
+                d="M14.9985 10.9781C14.9985 10.9781 13.4608 15.3126 12.73 16.0693C11.9993 16.826 10.7934 16.8471 10.0367 16.1163C9.27995 15.3855 9.25891 14.1797 9.98967 13.423C10.7204 12.6662 14.9985 10.9781 14.9985 10.9781Z"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinejoin="round"
+            >
+                <animateTransform
+                    attributeName="transform"
+                    type="rotate"
+                    values="-180 11.36 14.77; 92 11.36 14.77; -180 11.36 14.77"
+                    keyTimes="0; 0.5; 1"
+                    calcMode="spline"
+                    keySplines="0.45 0 0.55 1; 0.45 0 0.55 1"
+                    dur="2.4s"
+                    repeatCount="indefinite"
+                />
+            </path>
+            <path
+                d="M19.071 20.5355C20.8807 18.7259 22 16.2259 22 13.4645C22 7.94162 17.5229 3.46448 12 3.46448C6.47714 3.46448 2 7.94162 2 13.4645C2 16.2259 3.11929 18.7259 4.92893 20.5355"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+            />
+            <path d="M12 3.94067V5.84544" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M19.0692 7.34167L17.5889 8.54034" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M20.8203 15.0039L18.9644 14.5754" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M3.17969 15.0039L5.03563 14.5754" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M4.93091 7.34167L6.41118 8.54039" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+    );
+}
+
+interface ServiceBusyNoticeProps {
+    failureInfo?: unknown;
+    /** localized one-line description, e.g. "当前使用人数较多，请稍后再试。" */
+    desc?: string;
+    /** optional localized title, e.g. "模型服务繁忙" (task mode shows it; daily chat omits it) */
+    title?: string;
+    /** redacted exception text kept behind a "view details" disclosure (task mode) */
+    detail?: string;
+    /** support reference when the failure has no dependency failure_id */
+    referenceId?: string;
+    /** when provided, a low-key Retry button re-runs the request */
+    onRetry?: () => void;
+    /** disables the retry button + spins its icon while a retry is in flight */
+    retrying?: boolean;
+    /** Header icon: the animated 'gauge' (service under load, default) or the
+        static gray 'attention' mark (e.g. network timeout — not a load issue). */
+    icon?: 'gauge' | 'attention';
+    className?: string;
+}
+
+export function ServiceBusyNotice({
+    desc,
+    title,
+    failureInfo,
+    detail,
+    referenceId,
+    onRetry,
+    retrying,
+    icon = 'gauge',
+    className,
+}: ServiceBusyNoticeProps) {
+    const localize = useLocalize();
+    const failure = parseFailureInfo(failureInfo);
+    const displayTitle = failure ? localize(`api_errors.failure_${failure.category}`) : title;
+
+    // Right-aligned action group. It rides the description's last line when
+    // there is no detail disclosure, and the 查看详情 row when there is one —
+    // rendered from this one element so the two placements can't drift.
+    const actions = onRetry ? (
+        <div className="flex shrink-0 items-center gap-2">
+            <Button
+                color="default"
+                variant="filled"
+                size="small"
+                icon={<Outlined.Refresh />}
+                loading={retrying}
+                onClick={onRetry}
+            >
+                {localize('com_error_retry')}
+            </Button>
+        </div>
+    ) : null;
+
+    return (
+        <div
+            role="status"
+            className={cn('my-2 rounded-2xl border border-border bg-bg-page p-4 text-sm', className)}
+        >
+            <div className="flex items-start gap-2.5">
+                {/* The icon sits in a box exactly one line high, so it centers on
+                    the FIRST line of whatever is beside it: the 20px title line, or
+                    the relaxed (1.625 × 14px) description line when there is no
+                    title. A fixed top offset only ever fit one of the two. Same
+                    trick as the toast spec uses for wrapped copy. */}
+                <span
+                    className={cn(
+                        'flex shrink-0 items-center',
+                        title ? 'h-5' : 'h-[1.625em]',
+                    )}
+                >
+                    {icon === 'attention' ? (
+                        <Outlined.Attention size={16} className="text-text-3" />
+                    ) : (
+                        <BusyGaugeIcon size={16} className="text-text-3" />
+                    )}
+                </span>
+                <div className="min-w-0 flex-1">
+                    {displayTitle && <div className="font-medium text-text-2">{displayTitle}</div>}
+                    {/* No detail disclosure → the actions share the description's
+                        row, bottom-aligned so they read as centered on its LAST
+                        line (24px button ≈ the ~23px line box). */}
+                    <div className={cn('flex items-end gap-3', title && 'mt-1')}>
+                        <p className="min-w-0 flex-1 leading-relaxed text-text-3">{failure ? undefined : desc}</p>
+                        {actions}
+                    </div>
+
+                    <FailureInfoDetails failureInfo={failure} referenceId={referenceId} detail={detail} />
+                    {!failure && <ErrorDetailDisclosure detail={detail} />}
+
+                </div>
+            </div>
+        </div>
+    );
+}

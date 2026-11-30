@@ -1,0 +1,18 @@
+BiSheng source Chart {{ .Chart.Version }}.
+
+Use a compatible digest-locked image-set and official runtime catalog. Source lint/template
+checks are not a real cluster installation. See docker/helm/README.md.
+
+First user registration follows the normal super-admin flow.
+{{- if not .Values.gateway.enabled }}
+Gateway is disabled. Native DSH follows its independent setting.
+{{- end }}
+{{- if .Values.runtime.enabled }}
+Vibe is enabled. CNI NetworkPolicy and bounded SQLite-compatible CSI storage are required.
+Manual diagnosis is optional; no report renewal or environment preflight Job is installed.
+{{- end }}
+{{- if .Values.sandbox.enabled }}
+Code sandbox is enabled. Existing environments switching it off need the deferred endpoint/executor handling.
+{{- end }}
+
+kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "bisheng.frontendService" . }} 3001:{{ .Values.frontend.service.port }}

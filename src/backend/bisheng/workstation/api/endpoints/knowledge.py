@@ -1,0 +1,147 @@
+from datetime import datetime
+from urllib.parse import unquote
+from uuid import uuid4
+
+from fastapi import APIRouter, BackgroundTasks, File, Form, Query, Request, UploadFile
+
+from bisheng.api.v1.schemas import resp_200
+from bisheng.common.errcode.http_error import ServerError
+from bisheng.common.errcode.knowledge import KnowledgeTypeNotSupportedError
+from bisheng.core.cache.utils import save_uploaded_file
+from bisheng.core.storage.browser_object_path import parse_browser_object_reference
+from bisheng.core.storage.minio.minio_manager import get_minio_storage
+from bisheng.workstation.domain.services import WorkStationService
+from bisheng.workstation.domain.services.media_cover_service import (
+    MediaUploadStageTimer,
+    WorkstationMediaCoverService,
+)
+
+from ..dependencies import LoginUserDep
+
+router = APIRouter()
+
+
+def _resolve_minio_object_from_filepath(filepath: str, minio_client) -> tuple[str, str]:
+    """Parse a stored workstation attachment path into bucket + object name."""
+    normalized = filepath.strip()
+    if not normalized:
+        raise ValueError("filepath is empty")
+
+    parsed = parse_browser_object_reference(normalized, minio_client.bucket, minio_client.tmp_bucket)
+    if parsed is None:
+        raise ValueError(f"invalid minio filepath: {filepath}")
+    bucket_name, object_name = parsed
+
+    decoded_name = unquote(object_name)
+    while decoded_name != unquote(decoded_name):
+        decoded_name = unquote(decoded_name)
+    return bucket_name, decoded_name
+
+
+@router.get("/files/share-url")
+async def get_file_share_url(
+    filepath: str = Query(..., description="Stored MinIO path, e.g. /tmp-dir/foo.mp4"),
+    login_user=LoginUserDep,
+):
+    from bisheng.workstation.domain.services.object_download_service import ObjectDownloadService
+
+    minio_client = await get_minio_storage()
+    try:
+        bucket_name, object_name = _resolve_minio_object_from_filepath(filepath, minio_client)
+    except ValueError as exc:
+        raise ServerError(msg=str(exc), exception=exc) from exc
+
+    await ObjectDownloadService.require_owned(bucket_name, object_name, login_user, minio_client)
+    if not await minio_client.object_exists(bucket_name, object_name):
+        raise ServerError(msg="File not found in object storage")
+
+    share_url = await minio_client.get_share_link(object_name, bucket=bucket_name)
+    return resp_200(data={"url": share_url})
+
+
+@router.post("/knowledgeUpload")
+async def knowledge_upload(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    login_user=LoginUserDep,
+):
+    try:
+        # Reject before staging: this is the retired personal-KB endpoint,
+        # not the separate /files temporary conversation attachment endpoint.
+        raise KnowledgeTypeNotSupportedError()
+    finally:
+        await file.close()
+
+
+@router.get("/queryKnowledge")
+async def query_knowledge_list(request: Request, page: int, size: int, login_user=LoginUserDep):
+    res, total = await WorkStationService.queryKnowledgeList(request, login_user, page, size)
+    return resp_200(data={"list": res, "total": total})
+
+
+@router.delete("/deleteKnowledge")
+async def delete_knowledge(request: Request, file_id: int, login_user=LoginUserDep):
+    from bisheng.knowledge.application.deletion_compatibility import delete_legacy_files
+
+    res = await delete_legacy_files(request=request, identity=login_user, file_ids=[file_id])
+    return resp_200(data=res)
+
+
+@router.post("/files")
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(...),
+    file_id: str = Form(..., description="Doc.ID"),
+    login_user=LoginUserDep,
+):
+    del request  # reserved for future audit hooks
+    file_name = unquote(file.filename)
+    is_video = WorkstationMediaCoverService.is_video_filename(file_name)
+    timer = MediaUploadStageTimer(file_name, media_kind="video" if is_video else "file", file_id=file_id)
+    try:
+        timer.stage("handler_enter", content_type=file.content_type or "-")
+        minio_client = await get_minio_storage()
+        timer.stage("minio_client_ready", endpoint=minio_client.minio_config.endpoint)
+        timer.stage("file_read_start")
+        from bisheng.core.context.tenant import get_current_tenant_id
+        from bisheng.knowledge.domain.services.preview_source_service import PreviewSourceService
+        from bisheng.knowledge.domain.services.temp_upload_service import TempUploadService
+
+        tenant_id = get_current_tenant_id() or login_user.tenant_id
+        object_name = (
+            f"workstation/{tenant_id}/{login_user.user_id}/{uuid4().hex}{TempUploadService._safe_suffix(file_name)}"
+        )
+        file_path = await save_uploaded_file(file, "bisheng", object_name)
+        await PreviewSourceService.bind_owned_object(
+            bucket=minio_client.tmp_bucket, object_name=object_name, login_user=login_user
+        )
+        timer.stage("file_minio_put", filepath=file_path)
+        file_path = minio_client.clear_minio_share_host(file_path)
+        timer.stage("file_clear_host", filepath=file_path)
+        payload = {
+            "filepath": file_path,
+            "filename": file_name,
+            "type": file.content_type,
+            "user": login_user.user_id,
+            "_id": uuid4().hex,
+            "createdAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "temp_file_id": file_id,
+            "file_id": uuid4().hex,
+            "message": "File uploaded successfully",
+            "context": "message_attachment",
+            # Video cover is extracted at task submit ingest, not on upload.
+            "parsing_status": "completed",
+        }
+        timer.finish(filepath=file_path)
+        # F004 决策 12: parsing starts now instead of when the message is sent.
+        from bisheng.workstation.domain.services import direct_attachments
+
+        await direct_attachments.start_upload_parsing(payload, user_id=login_user.user_id)
+        return resp_200(data=payload)
+    except Exception as exc:
+        timer.fail(exc)
+        raise ServerError(msg=f"File upload failed: {exc!s}", exception=exc) from exc
+    finally:
+        await file.close()
