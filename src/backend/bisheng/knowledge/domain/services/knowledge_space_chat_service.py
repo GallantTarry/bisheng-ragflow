@@ -185,6 +185,25 @@ class KnowledgeSpaceChatService:
                     user_id=self.login_user.user_id,
                 )
             )
+        from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+            _, space_conf = await self.get_space_llm_config(model_id=model_id)
+            finally_docs = await RAGFlowSyncService.aretrieve_with_whitelist(
+                question=query,
+                knowledge_ids=[space.id],
+                allowed_file_ids=[file_id],
+                strict_file_whitelist=True,
+                max_content=space_conf.max_chunk_size,
+            )
+            for d in finally_docs:
+                d.metadata["knowledge_id"] = space.id
+            async for one in self._render_rag_response(session, finally_docs, query, model_id, None):
+                yield one
+            return
+
         milvus_vector = await KnowledgeRag.init_knowledge_milvus_vectorstore(self.login_user.user_id, knowledge=space)
         vector_retriever = milvus_vector.as_retriever(
             search_kwargs={"k": 100, "param": {"ef": 110}, "expr": f"document_id == {file_id}"}

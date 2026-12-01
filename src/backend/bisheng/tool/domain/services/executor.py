@@ -518,6 +518,57 @@ class ToolExecutor(BaseTool):
         )
 
     @classmethod
+    def _build_ragflow_library_tool(cls, knowledge: Knowledge, **kwargs) -> BaseTool:
+        from langchain_core.documents import Document
+
+        from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+        from bisheng.tool.domain.langchain.knowledge import CHAT_PROMPT, KnowledgeRetrieverTool, ToolInputSchema
+
+        class _RAGFlowLibraryRetrieverTool(KnowledgeRetrieverTool):
+            kb_id: int = 0
+
+            def _run(self, query: str, **_kw: Any) -> list[Document]:
+                docs = RAGFlowSyncService.retrieve_with_whitelist_sync(
+                    question=query,
+                    knowledge_ids=[self.kb_id],
+                    allowed_file_ids=None,
+                    strict_file_whitelist=False,
+                    max_content=self.max_content,
+                )
+                if self.rerank and docs:
+                    docs = self.rerank.compress_documents(docs, query)
+                return docs
+
+            async def _arun(self, query: str, **_kw: Any) -> list[Document]:
+                docs = await RAGFlowSyncService.aretrieve_with_whitelist(
+                    question=query,
+                    knowledge_ids=[self.kb_id],
+                    allowed_file_ids=None,
+                    strict_file_whitelist=False,
+                    max_content=self.max_content,
+                )
+                if self.rerank and docs:
+                    docs = await self.rerank.acompress_documents(docs, query)
+                return docs
+
+        llm = kwargs.pop("llm")
+        ephemeral_source = kwargs.pop("ephemeral_source", False)
+        chat_prompt = kwargs.pop("chat_prompt", CHAT_PROMPT)
+        kwargs.pop("callbacks", None)
+        if kwargs.get("rrf_weights") is None:
+            kwargs["rrf_weights"] = [0.5, 0.5]
+        retriever_tool = _RAGFlowLibraryRetrieverTool(kb_id=knowledge.id, **kwargs)
+        return KnowledgeRagTool(
+            name=f"knowledge_{knowledge.id}",
+            description=f"{knowledge.name}:{knowledge.description}",
+            args_schema=ToolInputSchema,
+            llm=llm,
+            chat_prompt=chat_prompt,
+            knowledge_retriever_tool=retriever_tool,
+            ephemeral_source=ephemeral_source,
+        )
+
+    @classmethod
     async def init_knowledge_tool(
         cls,
         invoke_user_id: int,
@@ -530,6 +581,11 @@ class ToolExecutor(BaseTool):
         knowledge = await KnowledgeDao.aquery_by_id(knowledge_id=knowledge_id)
         if not knowledge:
             raise ValueError(f"Knowledge with id {knowledge_id} not found.")
+        from bisheng.knowledge.domain.models.knowledge import KnowledgeTypeEnum
+        from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+        if is_ragflow_enabled() and knowledge.type != KnowledgeTypeEnum.QA.value:
+            return cls._build_ragflow_library_tool(knowledge, **kwargs)
         vector_client = await KnowledgeRag.init_knowledge_milvus_vectorstore(
             invoke_user_id, knowledge, login_user=login_user, reference_session=reference_session
         )
@@ -548,6 +604,11 @@ class ToolExecutor(BaseTool):
         knowledge = KnowledgeDao.query_by_id(knowledge_id=knowledge_id)
         if not knowledge:
             raise ValueError(f"Knowledge with id {knowledge_id} not found.")
+        from bisheng.knowledge.domain.models.knowledge import KnowledgeTypeEnum
+        from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+        if is_ragflow_enabled() and knowledge.type != KnowledgeTypeEnum.QA.value:
+            return cls._build_ragflow_library_tool(knowledge, **kwargs)
         vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(invoke_user_id, knowledge)
         es_client = KnowledgeRag.init_knowledge_es_vectorstore_sync(knowledge)
         return cls._init_knowledge_rag_tool(

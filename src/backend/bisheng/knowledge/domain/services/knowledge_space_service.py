@@ -3483,54 +3483,79 @@ class KnowledgeSpaceService(KnowledgeUtils):
 
         extra_file_ids = []
         if keyword:
-            query = {"match_phrase": {"text": keyword}}
-            if filter_files:
-                query = {
-                    "bool": {
-                        "must": [
-                            query,
-                            {"terms": {"metadata.document_id": filter_files}},
-                        ]
-                    }
-                }
-            es_vector = await KnowledgeRag.init_knowledge_es_vectorstore(knowledge=space)
-            # Bound the terms aggregation by the space's file count. Without an
-            # explicit size the ES terms agg defaults to 10 buckets, so a keyword
-            # matching the BODY of more than 10 files would silently surface only
-            # the top 10 (file-name matches are unaffected — they go through
-            # file_name=keyword below). Ceil defensively so a huge space cannot
-            # trigger a pathological aggregation; sum_other_doc_count flags the
-            # rare truncation past the ceiling.
-            file_count = await KnowledgeFileDao.async_count_file_by_knowledge_id(space_id) or 0
-            terms_size = min(max(file_count, 1), 10000)
-            es_result = await es_vector.client.search(
-                index=space.index_name,
-                body={
-                    "query": query,
-                    "aggs": {
-                        "document_ids": {
-                            "terms": {
-                                "field": "metadata.document_id",
-                                "size": terms_size,
-                            }
+            from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+            if is_ragflow_enabled():
+                from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+                try:
+                    rf_docs = await RAGFlowSyncService.aretrieve_with_whitelist(
+                        question=keyword,
+                        knowledge_ids=[space.id],
+                        allowed_file_ids=filter_files,
+                        strict_file_whitelist=filter_files is not None,
+                        similarity_threshold=0.1,
+                        page_size=64,
+                    )
+                    for d in rf_docs:
+                        doc_fid = d.metadata.get("document_id") if d.metadata else None
+                        if doc_fid is not None and str(doc_fid).isdecimal():
+                            fid_int = int(doc_fid)
+                            if fid_int not in extra_file_ids:
+                                extra_file_ids.append(fid_int)
+                except Exception as exc:
+                    logger.warning("ragflow keyword search in space {} skipped: {}", space_id, exc)
+                if filter_files:
+                    extra_file_ids = list(set(filter_files) & set(extra_file_ids))
+            else:
+                query = {"match_phrase": {"text": keyword}}
+                if filter_files:
+                    query = {
+                        "bool": {
+                            "must": [
+                                query,
+                                {"terms": {"metadata.document_id": filter_files}},
+                            ]
                         }
+                    }
+                es_vector = await KnowledgeRag.init_knowledge_es_vectorstore(knowledge=space)
+                # Bound the terms aggregation by the space's file count. Without an
+                # explicit size the ES terms agg defaults to 10 buckets, so a keyword
+                # matching the BODY of more than 10 files would silently surface only
+                # the top 10 (file-name matches are unaffected — they go through
+                # file-name=keyword below). Ceil defensively so a huge space cannot
+                # trigger a pathological aggregation; sum_other_doc_count flags the
+                # rare truncation past the ceiling.
+                file_count = await KnowledgeFileDao.async_count_file_by_knowledge_id(space_id) or 0
+                terms_size = min(max(file_count, 1), 10000)
+                es_result = await es_vector.client.search(
+                    index=space.index_name,
+                    body={
+                        "query": query,
+                        "aggs": {
+                            "document_ids": {
+                                "terms": {
+                                    "field": "metadata.document_id",
+                                    "size": terms_size,
+                                }
+                            }
+                        },
+                        "size": 0,
                     },
-                    "size": 0,
-                },
-            )
-            document_ids_agg = (es_result.get("aggregations") or {}).get("document_ids", {})
-            for one in document_ids_agg.get("buckets", []):
-                extra_file_ids.append(one["key"])
-            other_doc_count = document_ids_agg.get("sum_other_doc_count", 0)
-            if other_doc_count:
-                logger.warning(
-                    "keyword search in space {} truncated content matches: {} docs beyond terms size {}",
-                    space_id,
-                    other_doc_count,
-                    terms_size,
                 )
-            if filter_files:
-                extra_file_ids = list(set(filter_files) & set(extra_file_ids))
+                document_ids_agg = (es_result.get("aggregations") or {}).get("document_ids", {})
+                for one in document_ids_agg.get("buckets", []):
+                    extra_file_ids.append(one["key"])
+                other_doc_count = document_ids_agg.get("sum_other_doc_count", 0)
+                if other_doc_count:
+                    logger.warning(
+                        "keyword search in space {} truncated content matches: {} docs beyond terms size {}",
+                        space_id,
+                        other_doc_count,
+                        terms_size,
+                    )
+                if filter_files:
+                    extra_file_ids = list(set(filter_files) & set(extra_file_ids))
 
         # Exclude non-primary version files so only the current primary revision is visible.
         exclude_file_ids: list[int] | None = None
