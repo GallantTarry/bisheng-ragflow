@@ -332,6 +332,34 @@ class TestRAGFlowClientLifecycle(unittest.IsolatedAsyncioTestCase):
             seen,
         )
 
+    def test_transient_remote_protocol_disconnect_auto_retries(self):
+        """Simulate CPU-heavy OCR causing a dropped socket mid-poll; client must auto-retry transparently."""
+        calls = {"n": 0}
+
+        def flaky_handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"docs": [{"id": "doc_pdf_1", "ingestion_status": "COMPLETED", "chunk_count": 450}]},
+                },
+            )
+
+        transport = httpx.MockTransport(flaky_handler)
+        orig_sync = httpx.Client
+        with (
+            patch("httpx.Client", side_effect=lambda **kw: orig_sync(transport=transport, **kw)),
+            patch("time.sleep"),
+        ):
+            client = RAGFlowClient()
+            status = client.get_document_status_sync("ds_pdf", "doc_pdf_1")
+            self.assertEqual(status["state"], "DONE")
+            self.assertEqual(status["chunk_count"], 450)
+            self.assertEqual(calls["n"], 3)
+
 
 class TestMultiUserPermissionWhitelistIsolation(unittest.IsolatedAsyncioTestCase):
     """Simulate two ordinary employees in the same space ('666') with disjoint file permissions."""

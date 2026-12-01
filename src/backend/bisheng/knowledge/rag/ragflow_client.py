@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import os
+import time
 from typing import Any
 
 import httpx
@@ -14,6 +16,7 @@ from loguru import logger
 _DONE_STATES = frozenset({"DONE", "COMPLETED", "3"})
 _FAIL_STATES = frozenset({"FAIL", "FAILED", "CANCEL", "CANCELLED", "CANCELED", "STOPPED", "4", "2"})
 _RUNNING_STATES = frozenset({"UNSTART", "CREATED", "SCHEDULE", "SCHEDULED", "QUEUED", "RUNNING", "STOPPING", "0", "1", "5"})
+_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 
 
 def is_ragflow_enabled() -> bool:
@@ -62,6 +65,74 @@ class RAGFlowClient:
         self.timeout = timeout
         self.auth_headers = {"Authorization": f"Bearer {self.api_key}"}
         self.headers = {**self.auth_headers, "Content-Type": "application/json"}
+
+    def _request_sync(
+        self,
+        method: str,
+        url: str,
+        *,
+        timeout: float | None = None,
+        max_attempts: int = 4,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Execute sync HTTP call with automatic retry on transient socket disconnects / 502-504."""
+        eff_timeout = timeout if timeout is not None else self.timeout
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with httpx.Client(timeout=eff_timeout) as client:
+                    resp = client.request(method, url, **kwargs)
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_attempts:
+                    logger.warning(
+                        f"RAGFlow HTTP {resp.status_code} on {method} {url} (attempt {attempt}/{max_attempts}), retrying..."
+                    )
+                    time.sleep(0.5 * (2 ** (attempt - 1)))
+                    continue
+                return resp
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    f"RAGFlow transport error on {method} {url} (attempt {attempt}/{max_attempts}): {exc}; retrying..."
+                )
+                time.sleep(0.5 * (2 ** (attempt - 1)))
+        assert last_exc is not None
+        raise last_exc
+
+    async def _arequest(
+        self,
+        method: str,
+        url: str,
+        *,
+        timeout: float | None = None,
+        max_attempts: int = 4,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Execute async HTTP call with automatic retry on transient socket disconnects / 502-504."""
+        eff_timeout = timeout if timeout is not None else self.timeout
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with httpx.AsyncClient(timeout=eff_timeout) as client:
+                    resp = await client.request(method, url, **kwargs)
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_attempts:
+                    logger.warning(
+                        f"RAGFlow async HTTP {resp.status_code} on {method} {url} (attempt {attempt}/{max_attempts}), retrying..."
+                    )
+                    await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+                    continue
+                return resp
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    f"RAGFlow async transport error on {method} {url} (attempt {attempt}/{max_attempts}): {exc}; retrying..."
+                )
+                await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+        assert last_exc is not None
+        raise last_exc
 
     # ──────────────────────── Static Env Fallback ────────────────────────
 
@@ -142,24 +213,25 @@ class RAGFlowClient:
         if chunk_method:
             payload["chunk_method"] = chunk_method
 
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
+        resp = self._request_sync(
+            "POST",
+            f"{self.base_url}/api/v1/datasets",
+            headers=self.headers,
+            json=payload,
+        )
+        data = resp.json() if resp.content else {}
+        if self._needs_v1_dataset_retry(resp.status_code, data):
+            v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
+            resp = self._request_sync(
+                "POST",
                 f"{self.base_url}/api/v1/datasets",
                 headers=self.headers,
-                json=payload,
+                json=v1_payload,
             )
-            data = resp.json() if resp.content else {}
-            if self._needs_v1_dataset_retry(resp.status_code, data):
-                v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
-                resp = client.post(
-                    f"{self.base_url}/api/v1/datasets",
-                    headers=self.headers,
-                    json=v1_payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            else:
-                resp.raise_for_status()
+            resp.raise_for_status()
+            data = resp.json()
+        else:
+            resp.raise_for_status()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow create_dataset failed: {data.get('message')}")
         ds_id = (data.get("data") or {}).get("id")
@@ -181,24 +253,25 @@ class RAGFlowClient:
         if chunk_method:
             payload["chunk_method"] = chunk_method
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
+        resp = await self._arequest(
+            "POST",
+            f"{self.base_url}/api/v1/datasets",
+            headers=self.headers,
+            json=payload,
+        )
+        data = resp.json() if resp.content else {}
+        if self._needs_v1_dataset_retry(resp.status_code, data):
+            v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
+            resp = await self._arequest(
+                "POST",
                 f"{self.base_url}/api/v1/datasets",
                 headers=self.headers,
-                json=payload,
+                json=v1_payload,
             )
-            data = resp.json() if resp.content else {}
-            if self._needs_v1_dataset_retry(resp.status_code, data):
-                v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
-                resp = await client.post(
-                    f"{self.base_url}/api/v1/datasets",
-                    headers=self.headers,
-                    json=v1_payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            else:
-                resp.raise_for_status()
+            resp.raise_for_status()
+            data = resp.json()
+        else:
+            resp.raise_for_status()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow create_dataset failed: {data.get('message')}")
         ds_id = (data.get("data") or {}).get("id")
@@ -210,15 +283,14 @@ class RAGFlowClient:
         ids = [str(x) for x in dataset_ids if x]
         if not ids:
             return
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.request(
-                "DELETE",
-                f"{self.base_url}/api/v1/datasets",
-                headers=self.headers,
-                json={"ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "DELETE",
+            f"{self.base_url}/api/v1/datasets",
+            headers=self.headers,
+            json={"ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") not in (0, 102):  # 102: already absent in some RAGFlow versions
             logger.warning(f"RAGFlow delete_datasets non-zero response: {data}")
 
@@ -226,15 +298,14 @@ class RAGFlowClient:
         ids = [str(x) for x in dataset_ids if x]
         if not ids:
             return
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.request(
-                "DELETE",
-                f"{self.base_url}/api/v1/datasets",
-                headers=self.headers,
-                json={"ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await self._arequest(
+            "DELETE",
+            f"{self.base_url}/api/v1/datasets",
+            headers=self.headers,
+            json={"ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") not in (0, 102):
             logger.warning(f"RAGFlow adelete_datasets non-zero response: {data}")
 
@@ -243,14 +314,15 @@ class RAGFlowClient:
     def upload_document_sync(self, dataset_id: str, file_name: str, file_bytes: bytes) -> str:
         mime_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
         upload_timeout = max(self.timeout, 120.0 + len(file_bytes) / (1024 * 1024) * 5.0)
-        with httpx.Client(timeout=upload_timeout) as client:
-            resp = client.post(
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
-                headers=self.auth_headers,  # Let httpx set multipart boundary header
-                files=[("file", (file_name, file_bytes, mime_type))],
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "POST",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
+            timeout=upload_timeout,
+            headers=self.auth_headers,  # Let httpx set multipart boundary header
+            files=[("file", (file_name, file_bytes, mime_type))],
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow upload_document failed: {data.get('message')}")
         payload_data = data.get("data")
@@ -269,23 +341,24 @@ class RAGFlowClient:
             return
         url = f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
-                # RAGFlow 1.0+ uses PATCH; RAGFlow 0.x uses PUT
-                resp = client.patch(
+            # RAGFlow 1.0+ uses PATCH; RAGFlow 0.x uses PUT
+            resp = self._request_sync(
+                "PATCH",
+                url,
+                headers=self.headers,
+                json={"chunk_method": chunk_method},
+            )
+            if resp.status_code in (404, 405):
+                resp = self._request_sync(
+                    "PUT",
                     url,
                     headers=self.headers,
                     json={"chunk_method": chunk_method},
                 )
-                if resp.status_code in (404, 405):
-                    resp = client.put(
-                        url,
-                        headers=self.headers,
-                        json={"chunk_method": chunk_method},
-                    )
-                if resp.status_code < 400:
-                    data = resp.json()
-                    if data.get("code") != 0:
-                        logger.debug(f"RAGFlow update_document_parser ignored ({chunk_method}): {data.get('message')}")
+            if resp.status_code < 400:
+                data = resp.json()
+                if data.get("code") != 0:
+                    logger.debug(f"RAGFlow update_document_parser ignored ({chunk_method}): {data.get('message')}")
         except Exception as exc:
             logger.debug(f"RAGFlow update_document_parser skipped: {exc}")
 
@@ -293,27 +366,27 @@ class RAGFlowClient:
         ids = [str(x) for x in document_ids if x]
         if not ids:
             return
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/chunks",
-                headers=self.headers,
-                json={"document_ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "POST",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/chunks",
+            headers=self.headers,
+            json={"document_ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow parse_documents failed: {data.get('message')}")
 
     def get_document_status_sync(self, dataset_id: str, document_id: str) -> dict[str, Any]:
         """Fetch document parse status dict: ``{state, progress, chunk_count, progress_msg, raw}``."""
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
-                headers=self.auth_headers,
-                params={"id": document_id, "page": 1, "page_size": 10},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "GET",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
+            headers=self.auth_headers,
+            params={"id": document_id, "page": 1, "page_size": 10},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow get_document_status failed: {data.get('message')}")
         body = data.get("data") or {}
@@ -353,15 +426,14 @@ class RAGFlowClient:
         ids = [str(x) for x in document_ids if x]
         if not ids:
             return
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.request(
-                "DELETE",
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
-                headers=self.headers,
-                json={"ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "DELETE",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
+            headers=self.headers,
+            json={"ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") not in (0, 102):
             logger.warning(f"RAGFlow delete_documents non-zero response: {data}")
 
@@ -369,15 +441,14 @@ class RAGFlowClient:
         ids = [str(x) for x in document_ids if x]
         if not ids:
             return
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.request(
-                "DELETE",
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
-                headers=self.headers,
-                json={"ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await self._arequest(
+            "DELETE",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents",
+            headers=self.headers,
+            json={"ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") not in (0, 102):
             logger.warning(f"RAGFlow adelete_documents non-zero response: {data}")
 
@@ -399,14 +470,14 @@ class RAGFlowClient:
         }
         if keywords:
             params["keywords"] = keywords
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks",
-                headers=self.auth_headers,
-                params=params,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "GET",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks",
+            headers=self.auth_headers,
+            params=params,
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow list_chunks failed: {data.get('message')}")
         body = data.get("data") or {}
@@ -416,21 +487,22 @@ class RAGFlowClient:
 
     def update_chunk_sync(self, dataset_id: str, document_id: str, chunk_id: str, content: str) -> None:
         url = f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks/{chunk_id}"
-        with httpx.Client(timeout=self.timeout) as client:
-            # RAGFlow 1.0+ removed the PUT alias and requires PATCH; RAGFlow 0.x uses PUT
-            resp = client.patch(
+        # RAGFlow 1.0+ removed the PUT alias and requires PATCH; RAGFlow 0.x uses PUT
+        resp = self._request_sync(
+            "PATCH",
+            url,
+            headers=self.headers,
+            json={"content": content},
+        )
+        if resp.status_code in (404, 405):
+            resp = self._request_sync(
+                "PUT",
                 url,
                 headers=self.headers,
                 json={"content": content},
             )
-            if resp.status_code in (404, 405):
-                resp = client.put(
-                    url,
-                    headers=self.headers,
-                    json={"content": content},
-                )
-            resp.raise_for_status()
-            data = resp.json()
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow update_chunk failed: {data.get('message')}")
 
@@ -438,15 +510,14 @@ class RAGFlowClient:
         ids = [str(x) for x in chunk_ids if x]
         if not ids:
             return
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.request(
-                "DELETE",
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks",
-                headers=self.headers,
-                json={"chunk_ids": ids},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "DELETE",
+            f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks",
+            headers=self.headers,
+            json={"chunk_ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow delete_chunks failed: {data.get('message')}")
 
@@ -537,14 +608,14 @@ class RAGFlowClient:
         }
         if document_ids is not None:
             payload["document_ids"] = document_ids
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                f"{self.base_url}/api/v1/retrieval",
-                headers=self.headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = self._request_sync(
+            "POST",
+            f"{self.base_url}/api/v1/retrieval",
+            headers=self.headers,
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow retrieval failed: {data.get('message')}")
         chunks = (data.get("data") or {}).get("chunks", [])
@@ -583,14 +654,14 @@ class RAGFlowClient:
         }
         if document_ids is not None:
             payload["document_ids"] = document_ids
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                f"{self.base_url}/api/v1/retrieval",
-                headers=self.headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await self._arequest(
+            "POST",
+            f"{self.base_url}/api/v1/retrieval",
+            headers=self.headers,
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow retrieval failed: {data.get('message')}")
         chunks = (data.get("data") or {}).get("chunks", [])

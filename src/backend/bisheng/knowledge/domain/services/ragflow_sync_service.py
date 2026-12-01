@@ -178,10 +178,29 @@ class RAGFlowSyncService:
             poll_interval = max(1.0, float(os.getenv("RAGFLOW_POLL_INTERVAL", "3.0") or "3.0"))
 
             deadline = time.monotonic() + max_wait_seconds
+            consecutive_poll_errors = 0
+            max_consecutive_poll_errors = 10
             while True:
                 if guard is not None:
                     guard.checkpoint()
-                status_info = client.get_document_status_sync(dataset_id, ragflow_doc_id)
+                try:
+                    status_info = client.get_document_status_sync(dataset_id, ragflow_doc_id)
+                    consecutive_poll_errors = 0
+                except Exception as poll_exc:
+                    consecutive_poll_errors += 1
+                    if consecutive_poll_errors >= max_consecutive_poll_errors or time.monotonic() >= deadline:
+                        RAGFlowMapDao.update_file_sync_status_sync(
+                            db_file.id,
+                            sync_status="FAIL",
+                            error_msg=f"RAGFlow status poll failed ({consecutive_poll_errors}x): {poll_exc}"[:500],
+                        )
+                        raise
+                    logger.warning(
+                        f"Transient RAGFlow status poll error ({consecutive_poll_errors}/{max_consecutive_poll_errors}) "
+                        f"for file_id={db_file.id} doc_id={ragflow_doc_id}: {poll_exc}"
+                    )
+                    time.sleep(poll_interval)
+                    continue
                 state = status_info["state"]
                 chunk_count = status_info["chunk_count"]
                 progress_msg = status_info["progress_msg"]
