@@ -149,6 +149,14 @@ def delete_vector_files(file_ids: list[int], knowledge: Knowledge) -> bool:
     if not file_ids:
         return True
     logger.info(f"delete_files file_ids={file_ids} knowledge_id={knowledge.id}")
+    from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+    if is_ragflow_enabled():
+        from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+        RAGFlowSyncService.delete_files_from_ragflow_sync(file_ids)
+        KnowledgeUtils.delete_violation_display_chunks(file_ids)
+        return True
     logger.info("start init Milvus")
     vector_client = KnowledgeRag.init_knowledge_milvus_cleanup_sync(knowledge)
     logger.info("start init ES")
@@ -222,22 +230,28 @@ def addEmbedding(
 ):
     """Adding Files to Vector SumsesCunene"""
 
+    from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+    use_ragflow = is_ragflow_enabled()
     knowledge_info = KnowledgeDao.query_by_id(knowledge_id)
     space_guard = ProcessingWriteGuard(knowledge_id) if knowledge_info.type == KnowledgeTypeEnum.SPACE.value else None
-    with space_guard.write() if space_guard else nullcontext():
-        logger.info("start init Milvus")
-        vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(
-            knowledge_files[0].updater_id, knowledge=knowledge_info, metadata_schemas=KNOWLEDGE_RAG_METADATA_SCHEMA
-        )
-        vector_client = KnowledgeUtils.ensure_milvus_schema_ready(
-            invoke_user_id=knowledge_files[0].updater_id,
-            knowledge=knowledge_info,
-            vector_client=vector_client,
-        )
-        logger.info("start init ES")
-        es_client = KnowledgeRag.init_knowledge_es_vectorstore_sync(
-            knowledge=knowledge_info, metadata_schemas=KNOWLEDGE_RAG_METADATA_SCHEMA
-        )
+    vector_client = None
+    es_client = None
+    if not use_ragflow:
+        with space_guard.write() if space_guard else nullcontext():
+            logger.info("start init Milvus")
+            vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(
+                knowledge_files[0].updater_id, knowledge=knowledge_info, metadata_schemas=KNOWLEDGE_RAG_METADATA_SCHEMA
+            )
+            vector_client = KnowledgeUtils.ensure_milvus_schema_ready(
+                invoke_user_id=knowledge_files[0].updater_id,
+                knowledge=knowledge_info,
+                vector_client=vector_client,
+            )
+            logger.info("start init ES")
+            es_client = KnowledgeRag.init_knowledge_es_vectorstore_sync(
+                knowledge=knowledge_info, metadata_schemas=KNOWLEDGE_RAG_METADATA_SCHEMA
+            )
     for index, db_file in enumerate(knowledge_files):
         # Try to get chunks of a file from the cache
         db_file.parse_type = ParseType.UN_ETL4LM.value
@@ -250,6 +264,19 @@ def addEmbedding(
             if guard:
                 guard.checkpoint()
             logger.info(f"process_file_begin file_id={db_file.id} file_name={db_file.file_name}")
+            if use_ragflow:
+                from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+                RAGFlowSyncService.ingest_file_to_ragflow_sync(
+                    knowledge=knowledge_info,
+                    db_file=db_file,
+                    guard=guard,
+                )
+                db_file.status = KnowledgeFileStatus.SUCCESS.value
+                KnowledgeUtils.delete_violation_display_chunks([db_file.id])
+                status = "success"
+                continue
+
             knowledge_file_pipeline = KnowledgeFilePipeline(
                 invoke_user_id=db_file.user_id,
                 db_file=db_file,

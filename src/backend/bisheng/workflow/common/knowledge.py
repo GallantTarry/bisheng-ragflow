@@ -298,59 +298,159 @@ class RagUtils(BaseNode):
                     mapping[str(document_id)] = source_url
         return mapping
 
-    def _resolve_ragflow_dataset_ids(self) -> list[str]:
-        """校验毕昇权限后，将有权限的 knowledge_id 映射为内网 RAGFlow 的 dataset_id"""
-        if not is_ragflow_enabled() or self._knowledge_type not in ("knowledge", "space"):
+    def _resolve_ragflow_allowed_ids(self) -> list[int]:
+        """校验毕昇知识库访问权限，返回允许访问的毕昇 knowledge_id 列表"""
+        if not is_ragflow_enabled() or self._knowledge_type != "knowledge":
             return []
         if not self._knowledge_value:
             return []
         from bisheng.knowledge.domain.services.workflow_knowledge_authorization import authorized_knowledge_ids
 
-        allowed_ids = authorized_knowledge_ids(
+        allowed = authorized_knowledge_ids(
             identity_user_id=self.user_id if self._knowledge_auth else self.flow_user_id,
             tenant_id=self.tenant_id,
             knowledge_ids=self._knowledge_value,
             check_permission=self._knowledge_auth,
         )
-        if not allowed_ids:
-            return []
-        return RAGFlowClient.map_knowledge_ids(allowed_ids)
+        return [int(x) for x in (allowed or [])]
+
+    async def _acollect_ragflow_knowledge_scope(
+        self, allowed_ids: list[int]
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Return ``(whitelist_kb_ids, whitelist_file_ids, static_whole_kb_ids)`` for RAGFlow retrieval."""
+        from bisheng.core.database import get_async_db_session
+        from bisheng.knowledge.domain.models.knowledge import KnowledgeDao, KnowledgeTypeEnum
+        from bisheng.knowledge.domain.repositories.retrieval_file_repository import KnowledgeRetrievalFileRepository
+        from bisheng.knowledge.domain.services.knowledge_file_visibility_service import KnowledgeFileVisibilityService
+        from bisheng.knowledge.domain.services.space_flow_retrieval import abuild_scoped_login_user
+
+        knowledges = KnowledgeDao.get_list_by_ids(allowed_ids)
+        if not knowledges:
+            return [], [], []
+
+        env_map = RAGFlowClient.static_env_dataset_map()
+        non_primary_set = set(self._fetch_non_primary_file_ids(allowed_ids))
+        identity_user = None
+        if self._knowledge_auth and any(k.type == KnowledgeTypeEnum.SPACE.value for k in knowledges):
+            identity_user = await abuild_scoped_login_user(self.user_id, self.tenant_id)
+
+        whitelist_kb_ids: list[int] = []
+        whitelist_file_ids: list[int] = []
+        static_whole_kb_ids: list[int] = []
+        repo = KnowledgeRetrievalFileRepository()
+
+        for kb in knowledges:
+            milvus_str, es_filter = self._metadata_filter.get_knowledge_filter(knowledge=kb, parent_node=self)
+            if milvus_str is None and es_filter is None:
+                # Metadata filter active and matched 0 files
+                continue
+            meta_ids: set[int] | None = None
+            if es_filter and es_filter.get("filter"):
+                for clause in es_filter["filter"]:
+                    terms = (clause or {}).get("terms", {}).get("metadata.document_id")
+                    if terms is not None:
+                        meta_ids = {int(x) for x in terms}
+                        break
+
+            if kb.type == KnowledgeTypeEnum.SPACE.value:
+                if self._knowledge_auth:
+                    if identity_user is None:
+                        continue
+                    vis = KnowledgeFileVisibilityService(None, identity_user)
+                    visible = await vis.list_retrievable_file_ids(
+                        kb.id, list(meta_ids) if meta_ids is not None else None
+                    )
+                else:
+                    async with get_async_db_session() as session:
+                        eligible = await repo.alist_successful_files(session, space_id=kb.id)
+                    candidates = set(eligible) - non_primary_set
+                    if meta_ids is not None:
+                        candidates &= meta_ids
+                    visible = sorted(candidates)
+                if visible:
+                    whitelist_kb_ids.append(kb.id)
+                    whitelist_file_ids.extend(visible)
+                continue
+
+            # Document Library (type=0)
+            async with get_async_db_session() as session:
+                eligible = await repo.alist_successful_files(session, space_id=kb.id)
+            candidates = set(eligible) - non_primary_set
+            if meta_ids is not None:
+                candidates &= meta_ids
+                if candidates:
+                    whitelist_kb_ids.append(kb.id)
+                    whitelist_file_ids.extend(sorted(candidates))
+            elif candidates:
+                whitelist_kb_ids.append(kb.id)
+                whitelist_file_ids.extend(sorted(candidates))
+            elif str(kb.id) in env_map:
+                # Legacy admin static dataset with no local files uploaded in BiSheng
+                static_whole_kb_ids.append(kb.id)
+
+        return whitelist_kb_ids, whitelist_file_ids, static_whole_kb_ids
 
     def _retrieve_ragflow_question(self, question: str) -> list[Document]:
-        """调用内网 RAGFlow 检索，并按毕昇节点的 max_chunk_size 截断返回"""
-        total_weight = self._vector_weight + self._keyword_weight
-        vector_weight = (self._vector_weight / total_weight) if total_weight > 0 else 0.3
+        """按文件级权限白名单与元数据过滤条件调用内网 RAGFlow 检索"""
+        from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+        from bisheng.utils.async_utils import run_async_safe
 
-        hits = RAGFlowClient().retrieve_sync(
-            question=question,
-            dataset_ids=self._ragflow_dataset_ids or [],
-            top_k=1024,
-            page_size=20,
-            similarity_threshold=0.2,
-            vector_similarity_weight=vector_weight,
+        allowed_ids = self._resolve_ragflow_allowed_ids()
+        if not allowed_ids:
+            return []
+
+        wl_kb_ids, wl_file_ids, static_kb_ids = run_async_safe(
+            self._acollect_ragflow_knowledge_scope(allowed_ids), timeout=120
         )
-        selected: list[Document] = []
-        total_len = 0
-        for idx, (doc, _score) in enumerate(hits):
-            doc.metadata.setdefault("chunk_index", idx)
-            doc.metadata.setdefault("file_id", doc.metadata.get("document_id", ""))
-            content_len = len(doc.page_content or "")
-            if selected and total_len + content_len > self._max_chunk_size:
-                break
-            selected.append(doc)
-            total_len += content_len
-        return selected
+        docs: list[Document] = []
+        if wl_kb_ids and wl_file_ids:
+            docs.extend(
+                RAGFlowSyncService.retrieve_with_whitelist_sync(
+                    question=question,
+                    knowledge_ids=wl_kb_ids,
+                    allowed_file_ids=wl_file_ids,
+                    strict_file_whitelist=True,
+                    max_content=self._max_chunk_size,
+                    vector_weight=self._vector_weight,
+                    keyword_weight=self._keyword_weight,
+                )
+            )
+        if static_kb_ids:
+            docs.extend(
+                RAGFlowSyncService.retrieve_with_whitelist_sync(
+                    question=question,
+                    knowledge_ids=static_kb_ids,
+                    allowed_file_ids=None,
+                    strict_file_whitelist=False,
+                    max_content=self._max_chunk_size,
+                    vector_weight=self._vector_weight,
+                    keyword_weight=self._keyword_weight,
+                )
+            )
+        if len(docs) > 1 and wl_kb_ids and static_kb_ids:
+            docs.sort(key=lambda d: float(d.metadata.get("score", 0.0)), reverse=True)
+            trimmed: list[Document] = []
+            total_len = 0
+            for d in docs:
+                c_len = len(d.page_content or "")
+                if trimmed and total_len + c_len > self._max_chunk_size:
+                    break
+                trimmed.append(d)
+                total_len += c_len
+            docs = trimmed
+        return docs
 
     def retrieve_question(self, question: str) -> list[Document]:
-        if is_ragflow_enabled() and self._knowledge_type in ("knowledge", "space"):
-            if self._ragflow_dataset_ids is None:
-                self._ragflow_dataset_ids = self._resolve_ragflow_dataset_ids()
-            if self._ragflow_dataset_ids:
-                return self._retrieve_ragflow_question(question)
-
-        # F041: knowledge spaces go through the F029 view_file-filtered path.
+        # F041: knowledge spaces always go through the F029 view_file-filtered path
+        # (which routes to RAGFlow with file-level document_ids whitelist when USE_RAGFLOW=true).
         if self._knowledge_type == "space":
             return self._retrieve_space_question(question)
+
+        if is_ragflow_enabled() and self._knowledge_type == "knowledge":
+            if self._ragflow_dataset_ids is None:
+                self._ragflow_dataset_ids = RAGFlowClient.map_knowledge_ids(self._resolve_ragflow_allowed_ids())
+            if self._ragflow_dataset_ids:
+                return self._retrieve_ragflow_question(question)
         # 1: retrieve documents from multi retrievers
         knowledge_retriever_tool = KnowledgeRetrieverTool(
             vector_retriever=self._multi_milvus_retriever,
@@ -404,8 +504,8 @@ class RagUtils(BaseNode):
         )
 
     def init_multi_retriever(self):
-        if is_ragflow_enabled() and self._knowledge_type in ("knowledge", "space"):
-            self._ragflow_dataset_ids = self._resolve_ragflow_dataset_ids()
+        if is_ragflow_enabled() and self._knowledge_type == "knowledge":
+            self._ragflow_dataset_ids = RAGFlowClient.map_knowledge_ids(self._resolve_ragflow_allowed_ids())
             if self._ragflow_dataset_ids:
                 logger.info(f"RagUtils routed to RAGFlow datasets: {self._ragflow_dataset_ids}")
                 return
@@ -504,6 +604,8 @@ class RagUtils(BaseNode):
         conditions. Returns ``(None, None)`` when no filter is configured.
         """
         milvus_str, es_filter = self._metadata_filter.get_knowledge_filter(knowledge=space, parent_node=self)
+        if milvus_str is None and es_filter is None:
+            return "document_id in []", [{"terms": {"metadata.document_id": []}}]
         es_clauses = es_filter.get("filter") if es_filter else None
         return (milvus_str or None), es_clauses
 

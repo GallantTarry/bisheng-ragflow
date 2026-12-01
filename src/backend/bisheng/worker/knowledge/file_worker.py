@@ -99,6 +99,25 @@ def prepare_processing_file(
     detached = KnowledgeFile.model_validate(deepcopy(source.model_dump()))
     detached.simhash = None
     detached.similar_status = 0
+    from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+    if is_ragflow_enabled():
+        from langchain_core.documents import Document as _LCDocument
+
+        patch = {name: deepcopy(getattr(detached, name)) for name in FILE_PROCESSING_PATCH_FIELDS}
+        return PreparedFileProcessing(
+            file_id,
+            source.tenant_id,
+            space_id,
+            expected_model_config_revision,
+            expected_index_generation,
+            digest,
+            processing_snapshot["source_revision"],
+            (_LCDocument(page_content="ragflow_deferred"),),
+            patch,
+            2,
+            None,
+        )
     documents, status, code = (), 2, None
     pipeline = KnowledgeFilePipeline(
         invoke_user_id=invoke_user_id,
@@ -169,6 +188,49 @@ def write_processing_file(
             len(prepared.documents) if prepared.status == KnowledgeFileStatus.VIOLATION.value else 0,
             deepcopy(prepared.file_patch),
             prepared.error_code,
+        )
+    from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+    if is_ragflow_enabled():
+        from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+        try:
+            chunk_count = RAGFlowSyncService.ingest_file_to_ragflow_sync(
+                knowledge=knowledge,
+                db_file=source,
+                guard=ProcessingWriteGuard(space_id, prepared.file_id),
+            )
+        except (KnowledgeUnificationError, ProcessingCancelled):
+            raise
+        except BaseErrorCode as error:
+            logger.opt(exception=True).warning(
+                "RAGFlow processing rejected file={} code={}", prepared.file_id, error.Code
+            )
+            return FileProcessingResult(
+                prepared.file_id,
+                prepared.source_revision,
+                3,
+                0,
+                deepcopy(prepared.file_patch),
+                error.Code,
+            )
+        except Exception:
+            logger.exception("RAGFlow processing ingest failed file={}", prepared.file_id)
+            return FileProcessingResult(
+                prepared.file_id,
+                prepared.source_revision,
+                3,
+                0,
+                deepcopy(prepared.file_patch),
+                KnowledgeFileFailedError.Code,
+            )
+        KnowledgeUtils.delete_violation_display_chunks([prepared.file_id])
+        return FileProcessingResult(
+            prepared.file_id,
+            prepared.source_revision,
+            2,
+            chunk_count,
+            deepcopy(prepared.file_patch),
         )
     embedding = LLMService.get_bisheng_knowledge_embedding_sync(
         model_id=admitted.model_id, invoke_user_id=invoke_user_id

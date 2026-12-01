@@ -120,6 +120,60 @@ class RetrievalEngine:
         ``permission_filter`` log line per attempt (AC-27).
         """
         visibility = self._visibility_service()
+        from bisheng.knowledge.rag.ragflow_client import RAGFlowClient, is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+            visible_file_ids = await visibility.list_retrievable_file_ids(space.id, candidate_file_ids)
+            is_static_legacy_kb = (
+                space.type == KnowledgeTypeEnum.NORMAL.value
+                and candidate_file_ids is None
+                and not visible_file_ids
+                and str(space.id) in RAGFlowClient.static_env_dataset_map()
+            )
+            if not visible_file_ids and not is_static_legacy_kb:
+                logger.info(
+                    "permission_filter | engine=ragflow space_id={} strategy=empty accessible_ids_size=0 "
+                    "prefilter_candidate_size=0 retrieval_attempts=0 post_filter_dropped_count=0",
+                    space.id,
+                )
+                return []
+
+            docs = await RAGFlowSyncService.aretrieve_with_whitelist(
+                question=query,
+                knowledge_ids=[space.id],
+                allowed_file_ids=None if is_static_legacy_kb else visible_file_ids,
+                strict_file_whitelist=not is_static_legacy_kb,
+                max_content=max_content,
+            )
+            if not is_static_legacy_kb and docs:
+                unique_file_ids = {
+                    int(d.metadata.get("document_id"))
+                    for d in docs
+                    if d.metadata and str(d.metadata.get("document_id", "")).isdecimal()
+                }
+                permitted = await visibility.post_filter_retrievable_files(space.id, unique_file_ids)
+                survivors = [
+                    d
+                    for d in docs
+                    if str(d.metadata.get("document_id", "")).isdecimal()
+                    and int(d.metadata["document_id"]) in permitted
+                ]
+            else:
+                survivors = docs
+            for d in survivors:
+                d.metadata["knowledge_id"] = space.id
+            logger.info(
+                "permission_filter | engine=ragflow space_id={} strategy=in accessible_ids_size={} "
+                "prefilter_candidate_size={} retrieval_attempts=1 post_filter_dropped_count={}",
+                space.id,
+                len(visible_file_ids),
+                len(docs),
+                len(docs) - len(survivors),
+            )
+            return survivors
+
         conf = self._qa_filter_conf()
 
         index_filter = await visibility.build_index_prefilter(space.id, candidate_file_ids)
@@ -341,6 +395,18 @@ class RetrievalEngine:
             return await self._retrieve_one(
                 targets[0], query=query, tag_names=(tag_filters or {}).get(targets[0].id) or [], max_content=max_content
             )
+
+        from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            combined: list[tuple[int, Document]] = []
+            for target in targets:
+                t_tags = (tag_filters or {}).get(target.id) or []
+                combined.extend(
+                    await self._retrieve_one(target, query=query, tag_names=t_tags, max_content=max_content)
+                )
+            combined.sort(key=lambda item: float(item[1].metadata.get("score", 0.0)), reverse=True)
+            return combined
 
         visibility = self._visibility_service()
         prepared = []

@@ -123,6 +123,81 @@ async def _aretrieve_one_space(
     from bisheng.knowledge.domain.services.knowledge_file_visibility_service import (
         KnowledgeFileVisibilityService,
     )
+    from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+    if is_ragflow_enabled():
+        from bisheng.core.database import get_async_db_session
+        from bisheng.knowledge.domain.repositories.retrieval_file_repository import KnowledgeRetrievalFileRepository
+        from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+        meta_file_ids: list[int] | None = None
+        if metadata_filter_fn is not None:
+            extra_milvus_expr, extra_es_filter = metadata_filter_fn(space)
+            if extra_es_filter:
+                for clause in extra_es_filter:
+                    terms = (clause or {}).get("terms", {}).get("metadata.document_id")
+                    if terms is not None:
+                        meta_file_ids = [int(x) for x in terms]
+                        break
+
+        if identity_user is not None:
+            visibility = KnowledgeFileVisibilityService(request, identity_user)
+            visibility.version_repo = version_repo
+            allowed_file_ids = await visibility.list_retrievable_file_ids(space.id, meta_file_ids)
+            identity_label: Any = identity_user.user_id
+        else:
+            async with get_async_db_session() as session:
+                eligible = await KnowledgeRetrievalFileRepository().alist_successful_files(session, space_id=space.id)
+            non_primary: set[int] = set()
+            if version_repo is not None:
+                excluded = await version_repo.find_non_primary_file_ids_by_knowledge_ids([space.id])
+                non_primary = {int(x) for x in (excluded or [])}
+            candidates = set(eligible) - non_primary
+            if meta_file_ids is not None:
+                candidates &= set(meta_file_ids)
+            allowed_file_ids = sorted(candidates)
+            identity_label = "open"
+
+        if not allowed_file_ids:
+            logger.info(
+                "space_flow_retrieval | engine=ragflow space_id={} strategy=empty identity_user={} dropped=all",
+                space.id,
+                identity_label,
+            )
+            return []
+
+        weights = rrf_weights or _DEFAULT_RRF_WEIGHTS
+        docs = await RAGFlowSyncService.aretrieve_with_whitelist(
+            question=query,
+            knowledge_ids=[space.id],
+            allowed_file_ids=allowed_file_ids,
+            strict_file_whitelist=True,
+            max_content=max_content,
+            vector_weight=float(weights[0]) if len(weights) > 0 else 0.5,
+            keyword_weight=float(weights[1]) if len(weights) > 1 else 0.5,
+        )
+        if identity_user is not None and docs:
+            unique_file_ids = {
+                int(d.metadata.get("document_id"))
+                for d in docs
+                if d.metadata and str(d.metadata.get("document_id", "")).isdecimal()
+            }
+            permitted = await visibility.post_filter_retrievable_files(space.id, unique_file_ids)
+            survivors = [
+                d
+                for d in docs
+                if str(d.metadata.get("document_id", "")).isdecimal() and int(d.metadata["document_id"]) in permitted
+            ]
+        else:
+            survivors = docs
+        logger.info(
+            "space_flow_retrieval | engine=ragflow space_id={} strategy=in identity_user={} hit={} kept={}",
+            space.id,
+            identity_label,
+            len(docs),
+            len(survivors),
+        )
+        return survivors
 
     visibility = None
     if identity_user is not None:

@@ -189,6 +189,19 @@ class KnowledgeSpaceDirectDeleteService:
                         raise RuntimeError("knowledge deletion left Elasticsearch chunks")
             return
         if step == "milvus":
+            from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+            if is_ragflow_enabled():
+                from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+                await self._renew(job)
+                if job.operation_type == "knowledge_space_delete":
+                    await RAGFlowSyncService.adelete_space_from_ragflow(knowledge.id, delete_whole_dataset=True)
+                elif job.operation_type == "knowledge_space_clear" and not verification:
+                    await RAGFlowSyncService.adelete_space_from_ragflow(knowledge.id, clear_all_files=True)
+                elif file_ids:
+                    await RAGFlowSyncService.adelete_files_from_ragflow(file_ids)
+
             store = await asyncio.to_thread(
                 KnowledgeRag.init_knowledge_milvus_cleanup_sync, knowledge=knowledge, deletion_job=job
             )

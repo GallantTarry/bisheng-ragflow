@@ -968,6 +968,18 @@ class KnowledgeService(KnowledgeUtils):
         """
         if db_knowledge.type == KnowledgeTypeEnum.QA.value:
             return
+        from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            try:
+                from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+                RAGFlowSyncService.ensure_space_dataset_sync(db_knowledge)
+            except Exception:
+                logger.exception("init RAGFlow dataset error knowledge_id={}", db_knowledge.id)
+                if raise_on_error:
+                    raise
+            return
         try:
             vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(
                 invoke_user_id, knowledge=db_knowledge, metadata_schemas=KNOWLEDGE_RAG_METADATA_SCHEMA
@@ -1103,6 +1115,16 @@ class KnowledgeService(KnowledgeUtils):
                 cls._project_library_deletion(login_user, knowledge_id=knowledge_id, include_container=not only_clear),
                 timeout=300,
             )
+            from bisheng.knowledge.rag.ragflow_client import is_ragflow_enabled
+
+            if is_ragflow_enabled() and knowledge.type != KnowledgeTypeEnum.QA.value:
+                from bisheng.knowledge.domain.services.ragflow_sync_service import RAGFlowSyncService
+
+                RAGFlowSyncService.delete_space_from_ragflow_sync(
+                    knowledge_id,
+                    delete_whole_dataset=not only_clear,
+                    clear_all_files=only_clear,
+                )
             cls.delete_knowledge_file_in_vector(knowledge)
             cls.delete_knowledge_file_in_minio(knowledge_id)
             KnowledgeModelReferenceApplication.apply_removal(session, prepared)
@@ -2717,6 +2739,111 @@ class KnowledgeService(KnowledgeUtils):
         if readable_file_ids is not None and not readable_file_ids:
             return [], 0
 
+        from bisheng.knowledge.rag.ragflow_client import RAGFlowClient, is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            from bisheng.knowledge.domain.models.ragflow_mapping import RAGFlowMapDao
+
+            target_fids = (
+                readable_file_ids
+                if readable_file_ids is not None
+                else (requested_file_ids or KnowledgeFileDao.list_document_ids(knowledge_id))
+            )
+            if not target_fids:
+                return [], 0
+            fmaps = RAGFlowMapDao.get_file_maps_by_file_ids_sync(target_fids)
+            if fmaps:
+                eff_page = max(1, int(page or 1))
+                eff_limit = max(1, int(limit or 10))
+                file_list = KnowledgeFileDao.get_file_by_ids([m.bisheng_file_id for m in fmaps])
+                file_map = {one.id: one for one in file_list}
+                client = RAGFlowClient()
+                try:
+                    if len(fmaps) == 1:
+                        fm = fmaps[0]
+                        raw_chunks, total = client.list_chunks_sync(
+                            fm.ragflow_dataset_id,
+                            fm.ragflow_document_id,
+                            keywords=keyword or "",
+                            page=eff_page,
+                            page_size=eff_limit,
+                        )
+                        f_info = file_map.get(fm.bisheng_file_id)
+                        f_name = f_info.file_name if f_info else ""
+                        items: list[FileChunk] = []
+                        base_idx = (eff_page - 1) * eff_limit
+                        for idx, ch in enumerate(raw_chunks):
+                            items.append(
+                                FileChunk(
+                                    text=ch.get("content") or ch.get("content_with_weight") or "",
+                                    metadata={
+                                        "chunk_id": ch.get("id", ""),
+                                        "chunk_index": base_idx + idx,
+                                        "document_id": fm.bisheng_file_id,
+                                        "document_name": f_name,
+                                        "source": f_name,
+                                        "knowledge_id": knowledge_id,
+                                        "bbox": "",
+                                        "page": (
+                                            ch.get("positions")[0][0]
+                                            if ch.get("positions") and ch["positions"][0]
+                                            else 1
+                                        ),
+                                    },
+                                    parse_type=f_info.parse_type if f_info else None,
+                                )
+                            )
+                        return items, total
+
+                    # Multi-file view: paginate across mapped documents ordered by bisheng_file_id desc
+                    sorted_fmaps = sorted(fmaps, key=lambda x: x.bisheng_file_id, reverse=True)
+                    all_items: list[FileChunk] = []
+                    grand_total = 0
+                    start_offset = (eff_page - 1) * eff_limit
+                    end_offset = start_offset + eff_limit
+                    for fm in sorted_fmaps:
+                        raw_chunks, doc_total = client.list_chunks_sync(
+                            fm.ragflow_dataset_id,
+                            fm.ragflow_document_id,
+                            keywords=keyword or "",
+                            page=1,
+                            page_size=max(1, eff_limit if keyword else min(max(doc_total if False else 100, eff_limit), 200)),
+                        )
+                        f_info = file_map.get(fm.bisheng_file_id)
+                        f_name = f_info.file_name if f_info else ""
+                        if grand_total + doc_total > start_offset and len(all_items) < eff_limit:
+                            local_start = max(0, start_offset - grand_total)
+                            for idx, ch in enumerate(raw_chunks[local_start:]):
+                                if len(all_items) >= eff_limit:
+                                    break
+                                all_items.append(
+                                    FileChunk(
+                                        text=ch.get("content") or ch.get("content_with_weight") or "",
+                                        metadata={
+                                            "chunk_id": ch.get("id", ""),
+                                            "chunk_index": local_start + idx,
+                                            "document_id": fm.bisheng_file_id,
+                                            "document_name": f_name,
+                                            "source": f_name,
+                                            "knowledge_id": knowledge_id,
+                                            "bbox": "",
+                                            "page": 1,
+                                        },
+                                        parse_type=f_info.parse_type if f_info else None,
+                                    )
+                                )
+                        grand_total += doc_total
+                    return all_items, grand_total
+                except Exception as exc:
+                    logger.warning(f"act=get_ragflow_chunks error={exc!s}")
+                    raise KnowledgeChunkError.http_exception()
+            elif requested_file_ids:
+                scope = requested_file_ids if readable_file_ids is None else readable_file_ids
+                display = cls._violation_display_chunks(knowledge_id, scope, keyword, page, limit)
+                if display is not None:
+                    return display
+                return [], 0
+
         es_client, index_name = KnowledgeRag.open_stored_chunk_index_sync(db_knowledge, login_user=login_user)
 
         search_data = {
@@ -2873,6 +3000,23 @@ class KnowledgeService(KnowledgeUtils):
             timeout=60,
         )
 
+        from bisheng.knowledge.rag.ragflow_client import RAGFlowClient, is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            from bisheng.knowledge.domain.models.ragflow_mapping import RAGFlowMapDao
+
+            fm = RAGFlowMapDao.get_file_map_sync(file_id)
+            if fm is not None:
+                client = RAGFlowClient()
+                chunks, _total = client.list_chunks_sync(
+                    fm.ragflow_dataset_id, fm.ragflow_document_id, page=int(chunk_index) + 1, page_size=1
+                )
+                if not chunks or not chunks[0].get("id"):
+                    raise ValueError("chunk not found in RAGFlow")
+                client.update_chunk_sync(fm.ragflow_dataset_id, fm.ragflow_document_id, str(chunks[0]["id"]), text)
+                KnowledgeFileDao.update_file_updater(file_id, login_user.user_id, login_user.user_name)
+                return True
+
         logger.info(f"act=update_vector knowledge_id={knowledge_id} document_id={file_id} chunk_index={chunk_index}")
         vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(login_user.user_id, db_knowledge)
         # search metadata
@@ -2960,6 +3104,26 @@ class KnowledgeService(KnowledgeUtils):
         )
 
         logger.info(f"act=delete_vector knowledge_id={knowledge_id} document_id={file_id} chunk_index={chunk_index}")
+        from bisheng.knowledge.rag.ragflow_client import RAGFlowClient, is_ragflow_enabled
+
+        if is_ragflow_enabled():
+            from bisheng.knowledge.domain.models.ragflow_mapping import RAGFlowMapDao
+
+            fm = RAGFlowMapDao.get_file_map_sync(file_id)
+            if fm is not None:
+                client = RAGFlowClient()
+                chunks, total = client.list_chunks_sync(
+                    fm.ragflow_dataset_id, fm.ragflow_document_id, page=int(chunk_index) + 1, page_size=1
+                )
+                if not chunks or not chunks[0].get("id"):
+                    raise ValueError("chunk not found in RAGFlow")
+                client.delete_chunks_sync(fm.ragflow_dataset_id, fm.ragflow_document_id, [str(chunks[0]["id"])])
+                RAGFlowMapDao.update_file_sync_status_sync(
+                    file_id, sync_status="DONE", chunk_count=max(0, total - 1)
+                )
+                KnowledgeFileDao.update_file_updater(file_id, login_user.user_id, login_user.user_name)
+                return True
+
         vector_client = KnowledgeRag.init_knowledge_milvus_vectorstore_sync(login_user.user_id, db_knowledge)
         res = vector_client.col.delete(
             expr=f"document_id == {file_id} && chunk_index == {chunk_index}",

@@ -67,6 +67,7 @@ _TENANT_AWARE_MODEL_MODULES = (
     "bisheng.knowledge.domain.models.knowledge",
     "bisheng.knowledge.domain.models.knowledge_vector_cleanup",
     "bisheng.knowledge.domain.models.department_knowledge_space",
+    "bisheng.knowledge.domain.models.ragflow_mapping",
     "bisheng.llm.domain.models.llm_server",
     "bisheng.llm.domain.models.llm_call_log",
     "bisheng.llm.domain.models.llm_token_log",

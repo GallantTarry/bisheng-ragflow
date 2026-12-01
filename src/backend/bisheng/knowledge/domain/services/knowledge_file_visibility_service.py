@@ -204,6 +204,25 @@ class KnowledgeFileVisibilityService:
         # the result layer (post_filter_retrievable_files is the backstop).
         return IndexFilter(strategy="none", accessible_size=k)
 
+    async def list_retrievable_file_ids(
+        self,
+        space_id: int,
+        candidate_file_ids: list[int] | None = None,
+    ) -> list[int]:
+        """Return sorted primary, permission-visible file IDs in ``space_id`` (for RAGFlow document_ids whitelist)."""
+        non_primary_ids = await self._non_primary_ids(space_id)
+        space_primary_ids = await self._list_primary_file_ids_in_space(
+            space_id,
+            non_primary_ids=non_primary_ids,
+        )
+        candidates = set(space_primary_ids)
+        if candidate_file_ids is not None:
+            candidates &= {int(x) for x in candidate_file_ids}
+
+        scoped = await self._batch_visible_file_ids(space_id, candidates)
+        await self._require_retrieval_processing_idle(space_id, has_visible_files=bool(scoped))
+        return sorted(scoped)
+
     # ------------------------------------------------------------------
     # post_filter_visible_files — AD-01 / AD-08
     # ------------------------------------------------------------------
