@@ -1,200 +1,261 @@
-> Crafted in China. Like the teams behind DeepSeek and Black Myth: Wukong, we hope to bring more beauty to the world.
+<div align="center">
 
-<img src="docs/images/readme/bisheng-banner-en.png" alt="Bisheng banner">
+# BISHENG × RAGFlow Deep Integration
 
-<p align="center">
-    <a href="https://dataelem.feishu.cn/wiki/ZxW6wZyAJicX4WkG0NqcWsbynde"><img src="https://img.shields.io/badge/docs-Wiki-brightgreen"></a>
-    <img src="https://img.shields.io/github/license/dataelement/bisheng" alt="license"/>
-    <img src="https://img.shields.io/docker/pulls/dataelement/bisheng-frontend" alt="docker-pull-count" />
-    <a href="https://github.com/dataelement/bisheng/commits"><img src="https://img.shields.io/github/last-commit/dataelement/bisheng"></a>
-    <a href="https://star-history.com/#dataelement/bisheng&Timeline"><img src="https://img.shields.io/github/stars/dataelement/bisheng?color=yellow"></a> 
-</p>
-<p align="center">
-  <a href="./README.md">简体中文</a> |
-  <a href="./README_EN.md">English</a> |
-  <a href="./README_JPN.md">日本語</a> |
-  <a href="./README_ES.md">Español</a> |
-  <a href="./README_PT.md">Português</a> |
-  <a href="./README_RU.md">Русский</a>
-</p>
+**BiSheng manages users, permissions & workflows — RAGFlow silently powers heavy-duty document parsing & hybrid retrieval behind the scenes.**
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/717" target="_blank"><img src="https://trendshift.io/api/badge/repositories/717" alt="dataelement%2Fbisheng | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
-</p>
+**[简体中文](README.md) | [English](README_EN.md)**
 
-BISHENG is an **open-source, all-in-one enterprise Agent platform** focused on office productivity and putting enterprise AI applications to work. It is used by leading organizations across industries and Fortune 500 companies.
+</div>
 
-### Major update: BISHENG Desktop is here
+---
 
-BISHENG Desktop is built on DeepSeek Harness (DSH) and works with the BISHENG platform to provide a complete, open-source enterprise Agent platform solution that can be privately deployed and kept fully under your control.
+## 1. What Is This Project in Plain Words?
 
-Simply put, think of it as an open-source alternative to WorkBuddy / Doubao Work, allowing enterprises to truly own and control their AI capabilities.
+Out-of-the-box **BISHENG** excels at enterprise user management, multi-tenancy, nested folder/file access control (OpenFGA), Assistants, and visual Workflow orchestration. Meanwhile, **RAGFlow** offers best-in-class **DeepDoc layout-aware PDF parsing, complex cross-page Excel table chunking, and hybrid search**.
 
-![BISHENG web, desktop and mobile interfaces](docs/images/readme/bisheng-platform-overview.png)
+This repository combines the best of both worlds using a **"Front-Store, Back-Kitchen"** architecture:
 
-[Download BISHENG Desktop](https://dshdesktop.com/zh/enterprise/) · [BISHENG Desktop User Guide](https://dataelem.feishu.cn/wiki/BWSMwdc2Ciwif4kfe5HcyGHgn3b#share-QZrMdHGRdokzWixRl6vc30w1n8P)
+* **BiSheng as the Front Store (100% Unchanged UI)**: Ordinary employees log into BiSheng and see the exact same screens and click the exact same buttons as upstream BiSheng (creating Knowledge Spaces, organizing multi-level folders, uploading/deleting PDFs & spreadsheets, configuring file permissions, and chatting). **Zero lines of frontend code were changed** — employees never even know RAGFlow exists.
+* **RAGFlow as the Back Kitchen (Silent Engine)**: Whenever an employee creates a space, uploads a document, or asks a question, the BiSheng backend silently dispatches the heavy lifting (DeepDoc PDF layout parsing, table chunking, embedding, and hybrid retrieval) to an internal LAN RAGFlow server over HTTP REST API.
+* **Strict File-Level Permission Isolation (`document_ids` Whitelist)**: Even when multiple employees store restricted files inside the same Knowledge Space, BiSheng's permission engine (`KnowledgeFileVisibilityService`) calculates **the exact list of files the current user is authorized to view** before every query and sends that strict `document_ids` whitelist to RAGFlow. Unauthorized files are never searched or leaked.
 
-To customize the client (for example, to replace the logo), you can modify the [open-source client code](https://github.com/dataelement/bisheng-desktop).
+---
 
-> The BISHENG team open-sourced a desktop client for DSH ([dshdesktop.com](https://dshdesktop.com/)) on the very night DSH was released. BISHENG Desktop is built on DSHDesktop. To date, DSHDesktop has received over 900,000 downloads and 17.4K GitHub stars ⭐️. Individual users can use DSHDesktop.
->
-> [DSHDesktop website](https://dshdesktop.com/zh/)
+## 2. Comparison: Upstream vs. Early Static Map vs. This Full Edition
 
-## Features
+| Dimension | Upstream BiSheng | Early Static Edition (3-File Read-Only) | This Edition (Full Multi-User Auto-Sync) |
+| :--- | :--- | :--- | :--- |
+| **Target Users** | All employees | Admins only (pre-mapped static KBs) | **All ordinary employees across all spaces** |
+| **File Upload Flow** | Local parser → Milvus/ES | Admin manually uploads in RAGFlow UI | **Upload in BiSheng UI → silently synced to RAGFlow** |
+| **Manual Config / Restarts** | None | Edit `RAGFLOW_DATASET_MAP` & restart per KB | **Zero manual config, zero restarts (auto DB mapping)** |
+| **PDF & Table Parsing** | Built-in loaders | RAGFlow DeepDoc | **Auto-routed: `.xlsx/.csv` → `table`, PDF/Word → DeepDoc `naive`** |
+| **Per-File Access Control** | Supported | Dataset-level only (risk of cross-user leak) | **Strict file-level `document_ids` whitelist + post-filter** |
+| **Supported Chat Entrypoints** | All | Workflow nodes only | **Space Chat + Assistants + Workflow Nodes (100% coverage)** |
+| **Document Chunk Viewer** | Supported | Blank page | **Transparently proxies chunk view, search, edit & delete** |
 
-1. **🖥️ BISHENG Desktop: connect local work with your enterprise cloud**
+---
 
-   - **Two ways to work: Chat and Work**: Chat supports knowledge Q&A and multi-step cloud tasks. Work organizes materials in authorized local directories, generates editable Word, Excel and PowerPoint files, and keeps refining them based on your feedback.
-   - **Enterprise resources authorized by identity**: Use your enterprise account to access approved models, API/MCP tools, skills and knowledge spaces, or open published apps in the Application Center. Knowledge retrieval returns only the spaces and file content that the employee has permission to access.
-   - **Central model and credit management**: Administrators manage model access, monthly credits and call records. Enterprise model calls in Chat and Work share the current user's credit ledger; users can check their balance and usage.
-   - **Central distribution of enterprise extensions**: Administrators import plugins and workbenches centrally. Employees receive them according to enterprise configuration and authorization.
+## 3. How It Works Behind the Scenes
 
-2. **🛠️ Hosted Apps: publish apps your team builds to your colleagues**
+```mermaid
+flowchart LR
+    subgraph Front["1. Employee Actions (BiSheng Web UI, Zero Changes)"]
+        U["Ordinary Employees A / B / C"]
+        Act1["Create Space / Folders"]
+        Act2["Upload or Delete PDF / Excel"]
+        Act3["Ask Questions in Space / Assistant / Workflow"]
+        U --> Act1 & Act2 & Act3
+    end
 
-   - **Turn business needs into apps**: Build dedicated pages for registration forms, project registers or department dashboards. After an app goes online, employees with access click "Enter App" in the Application Center and use it in a new tab, without signing in again.
-   - **Develop locally, then submit to the platform**: Developers install the bisheng command-line tool, sign in with a service account key, and develop and debug the app locally, optionally with help from a Coding Agent. In the app manifest, the developer declares the runtime, resource tier, and the platform models and knowledge bases the app uses, then submits the app to the platform. The platform runs preflight checks, secret scanning and the build.
-   - **Go online after approval**: Approvers open the Approval Center, review the app's source file tree, preview the app, and then approve or reject it.
-   - **Central management by the app owner**: In Build → Apps, the app owner checks the resource tier, sets the visibility scope, enters third-party secrets, views and edits app data online, and takes the app online, offline or deletes it.
-   - **Reuse platform capabilities**: The platform injects the current visitor's identity into the app, so the app does not need its own sign-in. The app can call platform models and search knowledge bases with the visitor's permissions.
+    subgraph BS["2. BiSheng Backend (Users, Multi-Tenancy & Permissions)"]
+        Perm["OpenFGA Visibility Engine<br/>Computes allowed file_ids"]
+        DB[("MySQL Mapping Ledger<br/>ragflow_space_map<br/>ragflow_file_map")]
+        Worker["backend_worker (Celery)<br/>Streams file + Polls status every 3s"]
+    end
 
-   ![Release management of a BISHENG Hosted App](docs/images/readme/bisheng-vibe-app.png)
+    subgraph RF["3. Internal RAGFlow (Headless Parsing & Search Engine)"]
+        RF_DS["Auto Create / Delete Dataset<br/>POST & DELETE /api/v1/datasets"]
+        RF_DOC["DeepDoc Layout & Table Parsing<br/>/documents & /chunks"]
+        RF_RET["Whitelist-Scoped Hybrid Search<br/>POST /api/v1/retrieval"]
+    end
 
-3. **🚀 Task Mode: a general-purpose agent for complex, multi-step work**
-   You give it a goal and, if needed, attach files, knowledge bases, tools and skills. The agent breaks the goal into tasks, runs them step by step, and delivers an HTML, Markdown, PPT, Excel or Word file.
-
-   - 🧠 **Task planning + parallel sub-agents**: The main agent builds a task checklist, tracks progress, and gives independent research tasks to sub-agents that run in parallel.
-   - 🙋 **Human in the loop**: When the agent needs information that only you have, the task pauses until you answer.
-   - 🧰 **Plug-and-play skills**: Four built-in skill packs (Word, Excel, PPT and HTML report) work out of the box. You can also import your team's own skills from a local file or from GitHub.
-   - 📎 **Traceable conclusions**: Reports carry citation markers. Click a marker to open the source and go to the cited passage.
-   <p align="center"><img src="docs/images/readme/task-mode.png" alt="task-mode"></p>
-
-4. **📚 Knowledge Space: an enterprise knowledge base for teams**
-
-   - 🗂️ **Organized content**: Multi-level folders, tags, card and list views, and search by keyword and tag together.
-   - 👥 **Built by the team**: Invite members with a permission template (Owner / Manager / Editor / Viewer), or publish the space to the Knowledge Square so that others can join. A super admin can create a Department Space for a department in one step.
-   - 🔐 **Permissions down to a single file**: Spaces, folders and files use the same set of permission templates. You can grant access to a person, a department (including its sub-departments) or a user group in one step. Folders and files inherit permissions from their parent by default, and you can also set them separately.
-   - 💬 **AI Q&A**: Ask questions about one document or about the whole space. Answers show their sources; click a source to open the original text at the cited location.
-   <p align="center"><img src="docs/images/readme/knowledge-space.png" alt="knowledge-space"></p>
-
-5. **📡 Channels: external news delivered every day, and saved as knowledge in one click**
-
-   - 📰 **Topic channels**: Combine WeChat official accounts and websites into topic channels that update every day. A channel can have sub-channels.
-   - 🎯 **Precise filtering**: Custom rules filter titles and body text, so only relevant articles stay.
-   <p align="center"><img src="docs/images/readme/channel.png" alt="channel"></p>
-
-6. **🧩 Unique [BISHENG Workflow](https://dataelem.feishu.cn/wiki/R7HZwH5ZGiJUDrkHZXicA9pInif)**
-
-   - **Independent and complete orchestration framework**: There is no split between chatflow and workflow. Multi-turn conversation and automated processing can be in the same flow.
-   - **Human in the loop**: A running flow can stop and wait for a person to give input, confirm, or make changes.
-   - **Loops, parallel branches and batch runs in any combination**: Draw a circle to make a loop (most similar products do not support loops), place nodes side by side to run them in parallel, and select multiple items to run a batch. This fits complex scenarios such as document review and fixed-layout report generation.
-   <p align="center"><img src="https://dataelem.com/bs/bisheng_workflow.png" alt="workflow"></p>
-
-7. **🏢 Enterprise-grade features: the controls that enterprise AI needs**
-
-   - **Central desktop client management**: Administrators centrally configure the models, skills, API/MCP tools and knowledge spaces available in BISHENG Desktop, distribute plugins and workbenches through the enterprise plugin marketplace, and manage model access, monthly credits and call records.
-   - **Department and user management**: Maintain the organization structure, users and quotas.
-   - **Separate feature and resource permissions**: RBAC roles control feature menus and actions. ReBAC controls access to knowledge spaces, folders and individual files, with grants to individuals, departments (including sub-departments) or user groups. Folders and files inherit parent permissions by default and can also be configured independently.
-   - **Approvals**: Joining a knowledge space, subscribing to a channel, requesting menu permissions and other actions can require approval. You can customize approval flows and nodes.
-   - **Audit**: Records conversation content and system operation logs, searchable by user, time and module.
-   - **Dashboards** (commercial edition): Preset dashboards for user activity, application usage, token usage, knowledge base usage and more.
-   - **API key permission boundaries**: Administrators issue keys for service accounts, set expiration and interface permissions, and grant access to specific applications, knowledge bases and other resources. Interface permissions determine which actions are allowed; resource grants determine where those actions apply. Possessing a key does not grant access to the entire platform.
-
-     ![BISHENG API key issuance and permission settings](docs/images/readme/bisheng-api-key.png)
-
-   - **Xinchuang (domestic IT stack) support**: Supports both MySQL and Dameng DM8.
-   - Also: SSO/LDAP, high-availability deployment, content security review, traffic control, monitoring and statistics, and vulnerability scanning and fixes.
-   <p align="center"><img src="https://dataelem.com/bs/pro.png" alt="enterprise"></p>
-
-   ![BISHENG enterprise administration: desktop client credits and usage](docs/images/readme/bisheng-enterprise-management.png)
-
-8. **🔍 High-precision document parsing**: Our document parsing models are trained on a large amount of high-quality data collected over 5 years, and you can deploy them privately for free. They include high-precision models for printed text, handwriting and rare characters, table recognition, layout analysis, and seals.
-   <p align="center"><img src="https://dataelem.com/bs/ocr.png" alt="ocr"></p>
-
-
-## Quick start
-
-Before installing BISHENG, ensure the following requirements are met:
-
-- CPU >= 8 cores
-- RAM >= 32 GB
-- Docker installed and running
-- Docker Compose (V2 recommended)
-- Bash
-
-The default deployment includes MySQL, Redis, MinIO, OpenFGA, ES, and Milvus, among other components. OnlyOffice is optional and is not started by the base deployment.
-
-Download BISHENG using either of the following methods:
-
-```bash
-git clone https://github.com/dataelement/bisheng.git
-cd bisheng
+    Act1 -->|"Auto-provision & record"| DB
+    DB <--> RF_DS
+    Act2 -->|"Enqueue async job"| Worker
+    Worker -->|"Upload raw file + trigger parse"| RF_DOC
+    RF_DOC -->|"Sync DONE / FAIL status"| Worker
+    Worker -->|"Save BiSheng file_id ↔ RAGFlow doc_id"| DB
+    Act3 --> Perm
+    Perm -->|"Translate to whitelist"| DB
+    DB -->|"Send dataset_ids + document_ids"| RF_RET
+    RF_RET -->|"Reverse-map file_id for UI citations"| U
 ```
 
-If Git is unavailable, download and extract the ZIP archive:
+---
 
+## 4. What Was Changed in the Codebase? (14 Backend Files)
+
+> **Zero frontend files (`src/frontend`) were touched, and zero new third-party Python packages were added.** Everything lives inside `src/backend` behind the `USE_RAGFLOW` master switch.
+
+### 1. Database Mapping Ledger (BiSheng ID ↔ RAGFlow ID)
+| File Path | What It Does |
+| :--- | :--- |
+| `src/backend/bisheng/knowledge/domain/models/ragflow_mapping.py` | **Added**: Defines `ragflow_space_map` and `ragflow_file_map` SQLModel tables, sync/async DAOs, race-safe upserts, and hot-mount auto table creation. |
+| `src/backend/bisheng/core/database/alembic/versions/v3_1_0b2_ragflow_space_file_mapping.py` | **Added**: Single-head Alembic migration script executed automatically on container startup. |
+| `src/backend/bisheng/core/database/tenant_filter.py` | **Modified**: Registers the new mapping tables for automatic multi-tenant isolation. |
+
+### 2. RAGFlow HTTP v1 Client & Orchestration Service
+| File Path | What It Does |
+| :--- | :--- |
+| `src/backend/bisheng/knowledge/rag/ragflow_client.py` | **Upgraded**: Full sync/async RAGFlow HTTP v1 client (dataset CRUD, multipart upload, parser selection, parse trigger, status polling, chunk CRUD, and `document_ids` retrieval). |
+| `src/backend/bisheng/knowledge/domain/services/ragflow_sync_service.py` | **Added**: Orchestrates lazy/idempotent dataset creation, MinIO-to-RAGFlow file streaming, progress polling with cancellation guards, deletion sync, and whitelist retrieval. |
+
+### 3. Silent Hooks for Space Creation, Upload, Re-Parse & Deletion
+| File Path | What It Does |
+| :--- | :--- |
+| `src/backend/bisheng/api/services/knowledge_imp.py` | **Modified**: Intercepts Celery file ingestion (`addEmbedding`) and vector cleanup (`delete_vector_files`), routing files to RAGFlow instead of local Milvus/ES. |
+| `src/backend/bisheng/worker/knowledge/file_worker.py` | **Modified**: Routes Knowledge Space "Reprocess / Re-split" jobs through RAGFlow. |
+| `src/backend/bisheng/knowledge/domain/services/knowledge_space_direct_delete_service.py` | **Modified**: Syncs single-file, folder, space-clear, and full-space deletions to RAGFlow. |
+
+### 4. File-Level Permission Whitelist Retrieval & Chunk Viewer Proxy
+| File Path | What It Does |
+| :--- | :--- |
+| `src/backend/bisheng/knowledge/domain/services/knowledge_file_visibility_service.py` | **Modified**: Exposes `list_retrievable_file_ids` to compute primary, permission-visible file IDs for the active user. |
+| `src/backend/bisheng/knowledge/domain/services/retrieval_engine.py` | **Modified**: Wires `document_ids` whitelist retrieval into **Knowledge Space Chat** and **Workspace Retrieval** (short-circuiting to `[]` if visible files are empty). |
+| `src/backend/bisheng/knowledge/domain/services/space_flow_retrieval.py` | **Modified**: Wires `document_ids` whitelist retrieval into **Assistants** and **Space-bound Workflow Nodes**. |
+| `src/backend/bisheng/workflow/common/knowledge.py` | **Modified**: Upgrades **Workflow Knowledge Retriever Nodes** with DB mapping, metadata filters, and file whitelists (while keeping legacy `RAGFLOW_DATASET_MAP` fallback). |
+| `src/backend/bisheng/workflow/nodes/qa_retriever/qa_retriever.py` | **Retained**: Routes Workflow QA Retriever Nodes to RAGFlow. |
+| `src/backend/bisheng/knowledge/domain/services/knowledge_service.py` | **Modified**: Hooks library creation/deletion and proxies **Document Chunk View, Keyword Search, Edit & Delete** to RAGFlow. |
+
+---
+
+## 5. Beginner Step-by-Step Deployment Guide
+
+You only need **1 internal RAGFlow instance** and **3 environment variables** in BiSheng. All traffic stays strictly on your internal network.
+
+### Step 1: Prepare 2 Things in RAGFlow Web UI (~2 Minutes)
+
+1. Deploy RAGFlow on your internal server (**Important**: For offline/intranet servers, use the **full** official RAGFlow Docker image, **NOT** the `-slim` image, so built-in DeepDoc models are included).
+2. Log into the RAGFlow web interface:
+   * **Set Default Models**: Click your top-right avatar → **Model Providers** → **System Model Settings**, then select and save your default internal **Embedding Model** and **LLM** (BiSheng's auto-created datasets will inherit this automatically).
+   * **Generate an API Key**: Open **API** → **API Key** → create and copy a new key (looks like `ragflow-xxxxxxxxxxxxxxxxxxxx`).
+3. Note your RAGFlow internal URL and port (default port is `9380`, e.g., `http://192.168.1.100:9380`).
+   > 💡 **Tip**: Run `curl http://192.168.1.100:9380` from the BiSheng host machine to confirm the two servers can reach each other on the LAN.
+
+---
+
+### Step 2: Understand BiSheng's Two Backend Containers (Crucial!)
+
+In `docker/docker-compose.yml`, the BiSheng backend runs as **two twin containers** built from the same image:
+1. **`backend` (API Receptionist)**: Handles live web requests — creating spaces, checking permissions, running chat retrieval, and viewing chunks.
+2. **`backend_worker` (Background Celery Worker)**: Handles async heavy jobs — **streaming uploaded PDFs/spreadsheets to RAGFlow, polling parse progress, and executing async deletions**.
+
+> ⚠️ **Golden Rule**: You **MUST** add the 3 RAGFlow environment variables under **BOTH** `backend` and `backend_worker`!
+
+---
+
+### Step 3: Deploy (Choose Option A or Option B)
+
+#### Option A: Standard Docker Image Build (Recommended)
+
+**1) Build the custom BiSheng backend image from the repository root:**
 ```bash
-wget https://github.com/dataelement/bisheng/archive/refs/heads/main.zip
-unzip main.zip
-cd bisheng-main
+cd /path/to/bisheng-ragflow
+docker build -t bisheng-ragflow-backend:latest src/backend
 ```
 
-Run the installer from the repository root:
-
+**2) Prepare `docker/.env` (if deploying for the first time) and point to your new image:**
 ```bash
-bash docker/install.sh
+bash docker/install.sh --prepare-only
+```
+Edit `docker/.env` and update `BISHENG_BACKEND_IMAGE`:
+```env
+BISHENG_BACKEND_IMAGE=bisheng-ragflow-backend:latest
 ```
 
-On the first run, the installer creates `docker/.env` from `docker/.env.example`, validates the configuration, logs in to the image registry, pulls images, and starts the services. An existing `.env` is preserved. Run the installer before using `docker compose up`; the Compose configuration requires `.env`. Deployment uses prebuilt images and does not compile the downloaded source code.
+**3) Edit `docker/docker-compose.yml` and add the 3 environment variables to BOTH `backend` and `backend_worker`:**
+> ⚠️ **YAML Format Note**: `docker/docker-compose.yml` uses **`KEY: 'VALUE'` colon syntax** under `environment:` (do not mix `- KEY=VALUE` dash syntax).
 
-Check service status and startup logs:
-
-```bash
-cd docker
-docker compose ps
-docker compose logs -f backend backend_worker
+Under `backend:` → `environment:`:
+```yaml
+  backend:
+    # ... keep existing settings unchanged ...
+    environment:
+      # ... keep existing variables unchanged ...
+      USE_RAGFLOW: 'true'
+      RAGFLOW_BASE_URL: 'http://<YOUR_RAGFLOW_LAN_IP>:9380'
+      RAGFLOW_API_KEY: 'ragflow-xxxxxxxxxxxxxxxxxxxx'
 ```
 
-Once the services are ready, open `http://SERVER_IP:3001` in your browser and register a user. By default, the first registered user becomes the system admin. Configure your models afterward.
+Scroll down to `backend_worker:` → `environment:` and add the **exact same 3 lines**:
+```yaml
+  backend_worker:
+    # ... keep existing settings unchanged ...
+    environment:
+      # ... keep existing variables unchanged ...
+      USE_RAGFLOW: 'true'
+      RAGFLOW_BASE_URL: 'http://<YOUR_RAGFLOW_LAN_IP>:9380'
+      RAGFLOW_API_KEY: 'ragflow-xxxxxxxxxxxxxxxxxxxx'
+```
 
-To enable all features (BISHENG Desktop, Hosted Apps, fine-tuning, and more), see the documentation: [Self-hosting](https://dataelem.feishu.cn/wiki/BSCcwKd4Yiot3IkOEC8cxGW7nPc)
+**4) Start or update the services:**
+* **Fresh installation**:
+  ```bash
+  bash docker/install.sh
+  ```
+* **Updating an already-running BiSheng stack**:
+  ```bash
+  docker compose --env-file docker/.env -f docker/docker-compose.yml up -d backend backend_worker
+  ```
 
-## Acknowledgement
-This repo benefits from [langchain](https://github.com/langchain-ai/langchain), [unstructured](https://github.com/Unstructured-IO/unstructured) and [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory). Thanks for their wonderful works.
+---
 
-<b>Thank you to our contributors：</b>
+#### Option B: Zero-Build Volume Mount Upgrade (30-Second Hot Upgrade for Existing BiSheng)
 
-<a href="https://github.com/dataelement/bisheng/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=dataelement/bisheng" />
-</a>
+Because this integration introduces **zero new Python dependencies** and auto-creates the mapping tables at runtime, you can hot-mount the source code directly into an existing compatible BiSheng deployment without rebuilding the Docker image:
 
+1. Clone this repository onto your BiSheng server (e.g., `/opt/bisheng-ragflow`).
+2. In your `docker/docker-compose.yml`, under **both** `backend` and `backend_worker`:
+   * Add the 3 environment variables (`USE_RAGFLOW`, `RAGFLOW_BASE_URL`, `RAGFLOW_API_KEY`) under `environment:`;
+   * Mount the `bisheng` Python package under `volumes:`:
+     ```yaml
+     volumes:
+       # ... keep existing volume mounts ...
+       - /opt/bisheng-ragflow/src/backend/bisheng:/app/bisheng
+     ```
+3. Recreate both containers:
+   ```bash
+   docker compose --env-file docker/.env -f docker/docker-compose.yml up -d backend backend_worker
+   ```
 
+---
 
-## Community & contact
-Welcome to join our discussion group
+## 6. 5-Minute Verification Checklist
 
-<img src="https://www.dataelem.com/nstatic/qrcode.png" alt="Wechat QR Code">
+Log into the BiSheng web UI (`http://<SERVER_IP>:3001`) as an **ordinary employee** and verify:
 
+1. **Auto Dataset Creation**: Go to **Knowledge Space** → create a new space (e.g., `Test_Space_666`). Refresh your RAGFlow web UI — you will see a newly created dataset named `bs_t1_k..._Test_Space_666`!
+2. **Silent Upload & DeepDoc Parsing**: Upload a PDF or Excel table in BiSheng. Wait for the status badge to turn **Parsed / Success**, then click the file name — you will see the chunks parsed by RAGFlow right inside BiSheng.
+3. **Q&A & Source Citations**: Ask a question inside the Knowledge Space chat. BiSheng returns the answer along with clickable source document citations.
+4. **Permission Isolation & Deletion**: Log in as a second employee who has no permission on that file and ask the same question — zero chunks are leaked. Delete the file in BiSheng — the document disappears from RAGFlow automatically.
 
-<!--
-## Star History
+---
 
-[![Star History Chart](https://api.star-history.com/svg?repos=dataelement/bisheng&type=Date)](https://star-history.com/#dataelement/bisheng&Date)
--->
+## 7. Optional Tuning & Troubleshooting (FAQ)
 
-## Selected customers
+### 1. Environment Variables Reference
 
-BISHENG serves leading enterprises across industries. Here are some of our customers.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `USE_RAGFLOW` | `'false'` | **Master switch**: `'true'` enables RAGFlow; `'false'` instantly reverts to native BiSheng Milvus+ES |
+| `RAGFLOW_BASE_URL` | `""` | Internal RAGFlow URL, e.g. `'http://192.168.1.100:9380'` |
+| `RAGFLOW_API_KEY` | `""` | API key generated in RAGFlow (`ragflow-xxx`) |
+| `RAGFLOW_EMBEDDING_MODEL` | RAGFlow default | Optional: Override embedding model for auto-created datasets (e.g. `'BAAI/bge-m3@Ollama'`) |
+| `RAGFLOW_DEFAULT_PARSER_ID` | `'naive'` | Optional: Default parser template for non-table documents (spreadsheets auto-select `'table'`) |
+| `RAGFLOW_PARSE_TIMEOUT` | Dynamic (10m–2h) | Optional: Max polling timeout in seconds for huge scanned PDFs |
+| `RAGFLOW_DATASET_MAP` | `""` | Optional: Legacy static JSON map override (`'{"12":"ragflow_id"}'`), no longer needed for normal use |
 
-![China Meteorological Administration, HSBC, Bosch, Watsons, China Mobile and COFCO](docs/images/readme/bisheng-customer-logos-row-1.png)
+### 2. Common Troubleshooting
 
-![Shougang Group, China Baowu, CICC, SINOSURE, PetroChina and ICBC](docs/images/readme/bisheng-customer-logos-row-2.png)
+* **Q: Uploaded files stay stuck on "Parsing" or fail immediately.**
+  **A**: Check the Celery worker logs:
+  ```bash
+  bash scripts/deploy.sh logs worker
+  ```
+  The top 3 causes are:
+  1. Forgot to add the 3 environment variables to `backend_worker`;
+  2. Set `RAGFLOW_BASE_URL` to `127.0.0.1` instead of the host's real LAN IP (`127.0.0.1` inside a container points to the container itself!);
+  3. Default Embedding model has not been configured in RAGFlow's **System Model Settings**.
 
-![Bank of Chongqing, PowerChina, Huatai Securities, Huaxia Bank, Liaoning Financial Holdings and China Minsheng Bank](docs/images/readme/bisheng-customer-logos-row-3.png)
+* **Q: Do we need to recreate Knowledge Spaces that existed before enabling RAGFlow?**
+  **A**: **No.** Lazy provisioning is built in: the moment anyone uploads a new file into an older space, BiSheng automatically creates its corresponding RAGFlow dataset and records the mapping.
 
-![Longhua Capital, JSTI, China CITIC Bank, AVIVA-COFCO, BAIC Group and China Bond Rating](docs/images/readme/bisheng-customer-logos-row-4.png)
+* **Q: How do we roll back in an emergency if the RAGFlow server goes down for maintenance?**
+  **A**: Change `USE_RAGFLOW: 'true'` to `'false'` in `docker/docker-compose.yml` and run `up -d backend backend_worker`. BiSheng reverts to its native engine within seconds.
 
-## Enterprise inquiries
+---
 
-Contact us to discuss BISHENG enterprise deployment, desktop client integration, product demonstrations or business partnerships.
+## License
 
-[Contact the BISHENG team through the Feishu form](https://dataelem.feishu.cn/share/base/form/shrcnVow7GQwwKYEBCD41Bu5qoh)
+Released under the [Apache 2.0 License](LICENSE).
