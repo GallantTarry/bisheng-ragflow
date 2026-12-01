@@ -54,20 +54,27 @@
 
 ## 四、部署与环境变量配置
 
-使用本仓库代码构建后端镜像，并在毕昇 `docker-compose.yml` 的 **`backend` 服务和 `backend_worker`（Celery Worker）服务**中同时配置以下环境变量即可（**无需再手动配置 `RAGFLOW_DATASET_MAP`**）：
+毕昇后端在 [docker/docker-compose.yml](docker/docker-compose.yml) 中分为两个容器运行：
+* **`backend`**（前台 API 服务）：负责建库、权限计算、提问检索与切片预览；
+* **`backend_worker`**（后台 Celery 异步任务服务）：负责把员工上传的文件流式推给 RAGFlow、轮询解析进度与异步删除清理。
+
+因此部署时，请务必在 `docker/docker-compose.yml` 的 **`backend` 和 `backend_worker` 两个服务的 `environment:` 下同时添加**以下配置（注意保持与原文件一致的 `KEY: VALUE` 冒号格式，且**从此无需再手动配 `RAGFLOW_DATASET_MAP`**）：
 
 ```yaml
-environment:
-  # 总开关：true 启用 RAGFlow 全自动解析与检索，false 一键切回毕昇原版 Milvus+ES
-  - USE_RAGFLOW=true
-  # 内网 RAGFlow 服务地址
-  - RAGFLOW_BASE_URL=http://<内网RAGFlow_IP>:9380
-  # RAGFlow API Key
-  - RAGFLOW_API_KEY=ragflow-xxxxxxxxxxxxxxxx
+  backend:
+    environment:
+      # ... 原有配置保持不变 ...
+      USE_RAGFLOW: 'true'
+      RAGFLOW_BASE_URL: 'http://<内网RAGFlow_IP>:9380'
+      RAGFLOW_API_KEY: 'ragflow-xxxxxxxxxxxxxxxx'
+      # 可选：显式指定自动建库 Embedding 模型（不填则沿用 RAGFlow 系统默认模型）
+      # RAGFLOW_EMBEDDING_MODEL: 'BAAI/bge-m3@Ollama'
 
-  # ---------- 以下为可选高级项 ----------
-  # 可选：显式指定自动建库使用的 Embedding 模型（不填则自动沿用 RAGFlow 系统默认模型）
-  # - RAGFLOW_EMBEDDING_MODEL=BAAI/bge-m3@Ollama
-  # 可选：兼容旧版管理员手工静态映射兜底（一般无需再配）
-  # - RAGFLOW_DATASET_MAP={"12":"ragflow_dataset_id_xxx"}
+  backend_worker:
+    environment:
+      # ... 原有配置保持不变 ...
+      USE_RAGFLOW: 'true'
+      RAGFLOW_BASE_URL: 'http://<内网RAGFlow_IP>:9380'
+      RAGFLOW_API_KEY: 'ragflow-xxxxxxxxxxxxxxxx'
+      # RAGFLOW_EMBEDDING_MODEL: 'BAAI/bge-m3@Ollama'
 ```
