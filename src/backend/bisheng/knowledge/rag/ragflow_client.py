@@ -17,6 +17,33 @@ _DONE_STATES = frozenset({"DONE", "COMPLETED", "3"})
 _FAIL_STATES = frozenset({"FAIL", "FAILED", "CANCEL", "CANCELLED", "CANCELED", "STOPPED", "4", "2"})
 _RUNNING_STATES = frozenset({"UNSTART", "CREATED", "SCHEDULE", "SCHEDULED", "QUEUED", "RUNNING", "STOPPING", "0", "1", "5"})
 _RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+_MISSING_RESOURCE_HINTS = (
+    "can't find the dataset",
+    "cannot find the dataset",
+    "dataset not found",
+    "resource not found",
+    "you don't own the dataset",
+    "you do not own the dataset",
+    "lacks permission for datasets",
+    "doesn't exist",
+    "does not exist",
+    "document not found",
+    "don't own the document",
+)
+
+
+class RAGFlowDatasetNotFoundError(RuntimeError):
+    """Raised when a mapped RAGFlow dataset was manually deleted on the RAGFlow side."""
+
+
+def _is_missing_resource_error(status_code: int, data: dict[str, Any]) -> bool:
+    code = data.get("code")
+    if status_code == 404 or code == 404:
+        return True
+    if code is not None and code != 0:
+        msg = str(data.get("message") or "").lower()
+        return any(hint in msg for hint in _MISSING_RESOURCE_HINTS)
+    return False
 
 
 def is_ragflow_enabled() -> bool:
@@ -321,8 +348,12 @@ class RAGFlowClient:
             headers=self.auth_headers,  # Let httpx set multipart boundary header
             files=[("file", (file_name, file_bytes, mime_type))],
         )
+        data = resp.json() if resp.content else {}
+        if _is_missing_resource_error(resp.status_code, data):
+            raise RAGFlowDatasetNotFoundError(
+                f"RAGFlow dataset {dataset_id} missing during upload: {data.get('message')}"
+            )
         resp.raise_for_status()
-        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow upload_document failed: {data.get('message')}")
         payload_data = data.get("data")
@@ -476,8 +507,13 @@ class RAGFlowClient:
             headers=self.auth_headers,
             params=params,
         )
+        data = resp.json() if resp.content else {}
+        if _is_missing_resource_error(resp.status_code, data):
+            logger.warning(
+                f"RAGFlow list_chunks target missing (dataset={dataset_id}, doc={document_id}): {data.get('message')}"
+            )
+            return [], 0
         resp.raise_for_status()
-        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow list_chunks failed: {data.get('message')}")
         body = data.get("data") or {}
@@ -614,8 +650,12 @@ class RAGFlowClient:
             headers=self.headers,
             json=payload,
         )
+        data = resp.json() if resp.content else {}
+        if _is_missing_resource_error(resp.status_code, data):
+            raise RAGFlowDatasetNotFoundError(
+                f"RAGFlow retrieval target dataset missing ({dataset_ids}): {data.get('message')}"
+            )
         resp.raise_for_status()
-        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow retrieval failed: {data.get('message')}")
         chunks = (data.get("data") or {}).get("chunks", [])
@@ -660,8 +700,12 @@ class RAGFlowClient:
             headers=self.headers,
             json=payload,
         )
+        data = resp.json() if resp.content else {}
+        if _is_missing_resource_error(resp.status_code, data):
+            raise RAGFlowDatasetNotFoundError(
+                f"RAGFlow retrieval target dataset missing ({dataset_ids}): {data.get('message')}"
+            )
         resp.raise_for_status()
-        data = resp.json()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow retrieval failed: {data.get('message')}")
         chunks = (data.get("data") or {}).get("chunks", [])

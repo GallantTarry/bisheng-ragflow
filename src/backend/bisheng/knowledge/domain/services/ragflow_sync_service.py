@@ -20,6 +20,7 @@ from bisheng.knowledge.domain.models.ragflow_mapping import RAGFlowMapDao
 from bisheng.knowledge.domain.repositories.processing_fence_repository import ProcessingCancelled
 from bisheng.knowledge.rag.ragflow_client import (
     RAGFlowClient,
+    RAGFlowDatasetNotFoundError,
     infer_ragflow_parser_id,
     is_ragflow_enabled,
 )
@@ -152,11 +153,26 @@ class RAGFlowSyncService:
         file_size_mb = len(file_bytes) / (1024 * 1024)
         parser_id = infer_ragflow_parser_id(db_file.file_name)
 
-        ragflow_doc_id = client.upload_document_sync(
-            dataset_id=dataset_id,
-            file_name=db_file.file_name,
-            file_bytes=file_bytes,
-        )
+        try:
+            ragflow_doc_id = client.upload_document_sync(
+                dataset_id=dataset_id,
+                file_name=db_file.file_name,
+                file_bytes=file_bytes,
+            )
+        except RAGFlowDatasetNotFoundError:
+            if str(knowledge.id) in RAGFlowClient.static_env_dataset_map():
+                raise
+            logger.warning(
+                f"RAGFlow dataset {dataset_id} was manually deleted on RAGFlow; "
+                f"auto-rebuilding dataset for bisheng_knowledge_id={knowledge.id}"
+            )
+            RAGFlowMapDao.purge_stale_dataset_map_sync(dataset_id)
+            dataset_id = cls.ensure_space_dataset_sync(knowledge)
+            ragflow_doc_id = client.upload_document_sync(
+                dataset_id=dataset_id,
+                file_name=db_file.file_name,
+                file_bytes=file_bytes,
+            )
         RAGFlowMapDao.save_file_map_sync(
             bisheng_knowledge_id=knowledge.id,
             bisheng_file_id=db_file.id,
@@ -434,18 +450,55 @@ class RAGFlowSyncService:
             if not dataset_ids:
                 return []
 
-        hits = RAGFlowClient().retrieve_sync(
-            question=question,
-            dataset_ids=dataset_ids,
-            document_ids=document_ids,
-            top_k=1024,
-            page_size=page_size,
-            similarity_threshold=similarity_threshold,
-            vector_similarity_weight=vec_sim_weight,
-            reverse_file_map=reverse_file_map,
-            file_name_map=file_name_map,
-            dataset_to_knowledge_map=ds_to_kb,
-        )
+        client = RAGFlowClient()
+        try:
+            hits = client.retrieve_sync(
+                question=question,
+                dataset_ids=dataset_ids,
+                document_ids=document_ids,
+                top_k=1024,
+                page_size=page_size,
+                similarity_threshold=similarity_threshold,
+                vector_similarity_weight=vec_sim_weight,
+                reverse_file_map=reverse_file_map,
+                file_name_map=file_name_map,
+                dataset_to_knowledge_map=ds_to_kb,
+            )
+        except RAGFlowDatasetNotFoundError as exc:
+            logger.warning(f"Stale RAGFlow dataset detected during sync retrieval ({dataset_ids}): {exc}")
+            static_ds_ids = set(env_map.values())
+            if len(dataset_ids) == 1:
+                if dataset_ids[0] not in static_ds_ids:
+                    RAGFlowMapDao.purge_stale_dataset_map_sync(dataset_ids[0])
+                return []
+            hits = []
+            for single_ds in dataset_ids:
+                scoped_docs = (
+                    [fm.ragflow_document_id for fm in file_maps if fm.ragflow_dataset_id == single_ds and fm.ragflow_document_id]
+                    if strict_file_whitelist
+                    else None
+                )
+                if strict_file_whitelist and not scoped_docs:
+                    continue
+                try:
+                    hits.extend(
+                        client.retrieve_sync(
+                            question=question,
+                            dataset_ids=[single_ds],
+                            document_ids=scoped_docs,
+                            top_k=1024,
+                            page_size=page_size,
+                            similarity_threshold=similarity_threshold,
+                            vector_similarity_weight=vec_sim_weight,
+                            reverse_file_map=reverse_file_map,
+                            file_name_map=file_name_map,
+                            dataset_to_knowledge_map=ds_to_kb,
+                        )
+                    )
+                except RAGFlowDatasetNotFoundError:
+                    if single_ds not in static_ds_ids:
+                        RAGFlowMapDao.purge_stale_dataset_map_sync(single_ds)
+            hits.sort(key=lambda item: item[1], reverse=True)
 
         # Backfill reverse mapping for whole-dataset queries if any docs exist in ragflow_file_map
         if not strict_file_whitelist and hits:
@@ -539,18 +592,55 @@ class RAGFlowSyncService:
             if not dataset_ids:
                 return []
 
-        hits = await RAGFlowClient().aretrieve(
-            question=question,
-            dataset_ids=dataset_ids,
-            document_ids=document_ids,
-            top_k=1024,
-            page_size=page_size,
-            similarity_threshold=similarity_threshold,
-            vector_similarity_weight=vec_sim_weight,
-            reverse_file_map=reverse_file_map,
-            file_name_map=file_name_map,
-            dataset_to_knowledge_map=ds_to_kb,
-        )
+        client = RAGFlowClient()
+        try:
+            hits = await client.aretrieve(
+                question=question,
+                dataset_ids=dataset_ids,
+                document_ids=document_ids,
+                top_k=1024,
+                page_size=page_size,
+                similarity_threshold=similarity_threshold,
+                vector_similarity_weight=vec_sim_weight,
+                reverse_file_map=reverse_file_map,
+                file_name_map=file_name_map,
+                dataset_to_knowledge_map=ds_to_kb,
+            )
+        except RAGFlowDatasetNotFoundError as exc:
+            logger.warning(f"Stale RAGFlow dataset detected during async retrieval ({dataset_ids}): {exc}")
+            static_ds_ids = set(env_map.values())
+            if len(dataset_ids) == 1:
+                if dataset_ids[0] not in static_ds_ids:
+                    await RAGFlowMapDao.apurge_stale_dataset_map(dataset_ids[0])
+                return []
+            hits = []
+            for single_ds in dataset_ids:
+                scoped_docs = (
+                    [fm.ragflow_document_id for fm in file_maps if fm.ragflow_dataset_id == single_ds and fm.ragflow_document_id]
+                    if strict_file_whitelist
+                    else None
+                )
+                if strict_file_whitelist and not scoped_docs:
+                    continue
+                try:
+                    hits.extend(
+                        await client.aretrieve(
+                            question=question,
+                            dataset_ids=[single_ds],
+                            document_ids=scoped_docs,
+                            top_k=1024,
+                            page_size=page_size,
+                            similarity_threshold=similarity_threshold,
+                            vector_similarity_weight=vec_sim_weight,
+                            reverse_file_map=reverse_file_map,
+                            file_name_map=file_name_map,
+                            dataset_to_knowledge_map=ds_to_kb,
+                        )
+                    )
+                except RAGFlowDatasetNotFoundError:
+                    if single_ds not in static_ds_ids:
+                        await RAGFlowMapDao.apurge_stale_dataset_map(single_ds)
+            hits.sort(key=lambda item: item[1], reverse=True)
 
         if not strict_file_whitelist and hits:
             raw_doc_ids = [str(doc.metadata.get("ragflow_document_id") or "") for doc, _ in hits]

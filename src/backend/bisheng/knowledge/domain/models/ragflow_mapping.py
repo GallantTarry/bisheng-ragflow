@@ -198,6 +198,17 @@ class RAGFlowMapDao:
             )
             session.commit()
 
+    @classmethod
+    def purge_stale_dataset_map_sync(cls, stale_dataset_id: str) -> None:
+        """Remove space/file mappings pointing to a dataset manually deleted in RAGFlow (race-safe)."""
+        if not stale_dataset_id:
+            return
+        cls.ensure_tables_sync()
+        with get_sync_db_session() as session:
+            session.exec(delete(RAGFlowFileMap).where(RAGFlowFileMap.ragflow_dataset_id == str(stale_dataset_id)))
+            session.exec(delete(RAGFlowSpaceMap).where(RAGFlowSpaceMap.ragflow_dataset_id == str(stale_dataset_id)))
+            session.commit()
+
     # ──────────────────────── Space Map (Async) ───────────────────────
 
     @classmethod
@@ -260,6 +271,19 @@ class RAGFlowMapDao:
             )
             await session.exec(
                 delete(RAGFlowSpaceMap).where(RAGFlowSpaceMap.bisheng_knowledge_id == int(bisheng_knowledge_id))
+            )
+            await session.commit()
+
+    @classmethod
+    async def apurge_stale_dataset_map(cls, stale_dataset_id: str) -> None:
+        """Async removal of space/file mappings pointing to a dataset manually deleted in RAGFlow."""
+        if not stale_dataset_id:
+            return
+        cls.ensure_tables_sync()
+        async with get_async_db_session() as session:
+            await session.exec(delete(RAGFlowFileMap).where(RAGFlowFileMap.ragflow_dataset_id == str(stale_dataset_id)))
+            await session.exec(
+                delete(RAGFlowSpaceMap).where(RAGFlowSpaceMap.ragflow_dataset_id == str(stale_dataset_id))
             )
             await session.commit()
 

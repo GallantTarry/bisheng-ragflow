@@ -38,6 +38,7 @@ assert _CLIENT_SPEC and _CLIENT_SPEC.loader
 _CLIENT_SPEC.loader.exec_module(_client_mod)
 
 RAGFlowClient = _client_mod.RAGFlowClient
+RAGFlowDatasetNotFoundError = _client_mod.RAGFlowDatasetNotFoundError
 infer_ragflow_parser_id = _client_mod.infer_ragflow_parser_id
 is_ragflow_enabled = _client_mod.is_ragflow_enabled
 normalize_ragflow_run_state = _client_mod.normalize_ragflow_run_state
@@ -359,6 +360,38 @@ class TestRAGFlowClientLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["state"], "DONE")
             self.assertEqual(status["chunk_count"], 450)
             self.assertEqual(calls["n"], 3)
+
+    async def test_deleted_ragflow_dataset_raises_not_found_and_list_chunks_graceful_empty(self):
+        """When an admin deletes a dataset in RAGFlow UI, upload/retrieve raise RAGFlowDatasetNotFoundError and chunks return []."""
+
+        def missing_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            method = request.method
+            if method == "POST" and path.endswith("/documents"):
+                return httpx.Response(200, json={"code": 102, "message": "Can't find the dataset with ID gone_ds!"})
+            if method == "POST" and path == "/api/v1/retrieval":
+                return httpx.Response(200, json={"code": 404, "message": "Resource not found"})
+            if method == "GET" and path.endswith("/chunks"):
+                return httpx.Response(200, json={"code": 102, "message": "Can't find the dataset with ID gone_ds!"})
+            return httpx.Response(404, json={"code": 404, "message": "Not Found"})
+
+        transport = httpx.MockTransport(missing_handler)
+        orig_sync = httpx.Client
+        orig_async = httpx.AsyncClient
+        with (
+            patch("httpx.Client", side_effect=lambda **kw: orig_sync(transport=transport, **kw)),
+            patch("httpx.AsyncClient", side_effect=lambda **kw: orig_async(transport=transport, **kw)),
+        ):
+            client = RAGFlowClient()
+            with self.assertRaises(RAGFlowDatasetNotFoundError):
+                client.upload_document_sync("gone_ds", "a.txt", b"hello")
+            with self.assertRaises(RAGFlowDatasetNotFoundError):
+                client.retrieve_sync("q", ["gone_ds"], document_ids=["doc_1"])
+            with self.assertRaises(RAGFlowDatasetNotFoundError):
+                await client.aretrieve("q", ["gone_ds"], document_ids=["doc_1"])
+            chunks, total = client.list_chunks_sync("gone_ds", "doc_1")
+            self.assertEqual(chunks, [])
+            self.assertEqual(total, 0)
 
 
 class TestMultiUserPermissionWhitelistIsolation(unittest.IsolatedAsyncioTestCase):
