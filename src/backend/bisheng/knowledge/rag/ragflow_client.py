@@ -11,9 +11,9 @@ import httpx
 from langchain_core.documents import Document
 from loguru import logger
 
-_DONE_STATES = frozenset({"DONE", "3"})
-_FAIL_STATES = frozenset({"FAIL", "4", "CANCEL", "2"})
-_RUNNING_STATES = frozenset({"UNSTART", "0", "RUNNING", "1"})
+_DONE_STATES = frozenset({"DONE", "COMPLETED", "3"})
+_FAIL_STATES = frozenset({"FAIL", "FAILED", "CANCEL", "CANCELLED", "CANCELED", "STOPPED", "4", "2"})
+_RUNNING_STATES = frozenset({"UNSTART", "CREATED", "SCHEDULE", "SCHEDULED", "QUEUED", "RUNNING", "STOPPING", "0", "1", "5"})
 
 
 def is_ragflow_enabled() -> bool:
@@ -113,6 +113,21 @@ class RAGFlowClient:
 
     # ──────────────────────── Dataset CRUD ────────────────────────
 
+    @staticmethod
+    def _build_v1_dataset_payload(payload: dict[str, Any], chunk_method: str | None) -> dict[str, Any]:
+        """Build RAGFlow 1.0+ dataset creation payload (`parse_type=1` + canonical `parser_id`)."""
+        v1_payload = {k: v for k, v in payload.items() if k != "chunk_method"}
+        v1_payload["parse_type"] = 1
+        v1_payload["parser_id"] = "general" if not chunk_method or chunk_method == "naive" else chunk_method
+        return v1_payload
+
+    @staticmethod
+    def _needs_v1_dataset_retry(status_code: int, data: dict[str, Any]) -> bool:
+        if status_code < 400 and data.get("code") == 0:
+            return False
+        msg = str(data.get("message") or data.get("error") or "").lower()
+        return "parse_type" in msg or "parser_id" in msg or "chunk_method" in msg
+
     def create_dataset_sync(
         self,
         name: str,
@@ -133,8 +148,18 @@ class RAGFlowClient:
                 headers=self.headers,
                 json=payload,
             )
-            resp.raise_for_status()
-            data = resp.json()
+            data = resp.json() if resp.content else {}
+            if self._needs_v1_dataset_retry(resp.status_code, data):
+                v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
+                resp = client.post(
+                    f"{self.base_url}/api/v1/datasets",
+                    headers=self.headers,
+                    json=v1_payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            else:
+                resp.raise_for_status()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow create_dataset failed: {data.get('message')}")
         ds_id = (data.get("data") or {}).get("id")
@@ -162,8 +187,18 @@ class RAGFlowClient:
                 headers=self.headers,
                 json=payload,
             )
-            resp.raise_for_status()
-            data = resp.json()
+            data = resp.json() if resp.content else {}
+            if self._needs_v1_dataset_retry(resp.status_code, data):
+                v1_payload = self._build_v1_dataset_payload(payload, chunk_method)
+                resp = await client.post(
+                    f"{self.base_url}/api/v1/datasets",
+                    headers=self.headers,
+                    json=v1_payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            else:
+                resp.raise_for_status()
         if data.get("code") != 0:
             raise RuntimeError(f"RAGFlow create_dataset failed: {data.get('message')}")
         ds_id = (data.get("data") or {}).get("id")
@@ -232,13 +267,21 @@ class RAGFlowClient:
     def update_document_parser_sync(self, dataset_id: str, document_id: str, chunk_method: str) -> None:
         if not chunk_method:
             return
+        url = f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}"
         try:
             with httpx.Client(timeout=self.timeout) as client:
-                resp = client.put(
-                    f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}",
+                # RAGFlow 1.0+ uses PATCH; RAGFlow 0.x uses PUT
+                resp = client.patch(
+                    url,
                     headers=self.headers,
                     json={"chunk_method": chunk_method},
                 )
+                if resp.status_code in (404, 405):
+                    resp = client.put(
+                        url,
+                        headers=self.headers,
+                        json={"chunk_method": chunk_method},
+                    )
                 if resp.status_code < 400:
                     data = resp.json()
                     if data.get("code") != 0:
@@ -285,9 +328,19 @@ class RAGFlowClient:
         if not target:
             raise RuntimeError(f"RAGFlow document {document_id} not found in dataset {dataset_id}")
         progress = target.get("progress", 0.0)
-        state = normalize_ragflow_run_state(target.get("run"), progress)
+        raw_run = target.get("run")
+        if raw_run is None or str(raw_run).strip() == "":
+            raw_run = target.get("ingestion_status")
+        state = normalize_ragflow_run_state(raw_run, progress)
         chunk_count = int(target.get("chunk_count") or target.get("chunk_num") or 0)
-        progress_msg = str(target.get("progress_msg") or "")
+        raw_msg = target.get("progress_msg")
+        if isinstance(raw_msg, list):
+            progress_msg = "; ".join(str(x) for x in raw_msg if x)
+        elif raw_msg:
+            progress_msg = str(raw_msg)
+        else:
+            latest_evt = target.get("latest_ingestion_event")
+            progress_msg = str(latest_evt.get("message") or "") if isinstance(latest_evt, dict) else ""
         return {
             "state": state,
             "progress": float(progress or 0.0),
@@ -339,7 +392,11 @@ class RAGFlowClient:
         page: int = 1,
         page_size: int = 10,
     ) -> tuple[list[dict[str, Any]], int]:
-        params: dict[str, Any] = {"page": max(1, int(page)), "page_size": max(1, int(page_size))}
+        # RAGFlow 1.0 enforces 1 <= page_size <= 100 and rejects values > 100
+        params: dict[str, Any] = {
+            "page": max(1, int(page)),
+            "page_size": min(100, max(1, int(page_size))),
+        }
         if keywords:
             params["keywords"] = keywords
         with httpx.Client(timeout=self.timeout) as client:
@@ -358,12 +415,20 @@ class RAGFlowClient:
         return chunks, total
 
     def update_chunk_sync(self, dataset_id: str, document_id: str, chunk_id: str, content: str) -> None:
+        url = f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks/{chunk_id}"
         with httpx.Client(timeout=self.timeout) as client:
-            resp = client.put(
-                f"{self.base_url}/api/v1/datasets/{dataset_id}/documents/{document_id}/chunks/{chunk_id}",
+            # RAGFlow 1.0+ removed the PUT alias and requires PATCH; RAGFlow 0.x uses PUT
+            resp = client.patch(
+                url,
                 headers=self.headers,
                 json={"content": content},
             )
+            if resp.status_code in (404, 405):
+                resp = client.put(
+                    url,
+                    headers=self.headers,
+                    json={"content": content},
+                )
             resp.raise_for_status()
             data = resp.json()
         if data.get("code") != 0:
@@ -420,6 +485,9 @@ class RAGFlowClient:
 
             bs_file_id: int | str = rev_map.get(raw_doc_id, raw_doc_id)
             doc_name = names.get(bs_file_id, raw_doc_name) if isinstance(bs_file_id, int) else raw_doc_name
+            raw_pos = chunk.get("positions")
+            first_pos = raw_pos[0] if isinstance(raw_pos, list) and raw_pos else None
+            page_num = first_pos[0] if isinstance(first_pos, (list, tuple)) and first_pos else 1
             metadata: dict[str, Any] = {
                 "chunk_id": chunk.get("id", ""),
                 "chunk_index": idx,
@@ -429,9 +497,9 @@ class RAGFlowClient:
                 "source": doc_name,
                 "document_name": doc_name,
                 "dataset_id": raw_ds_id,
-                "positions": chunk.get("positions", []),
+                "positions": raw_pos if isinstance(raw_pos, list) else [],
                 "bbox": "",
-                "page": (chunk.get("positions")[0][0] if chunk.get("positions") and chunk["positions"][0] else 1),
+                "page": page_num,
                 "score": score,
             }
             if raw_ds_id in ds_to_kb:

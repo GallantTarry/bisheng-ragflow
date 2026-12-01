@@ -2773,6 +2773,9 @@ class KnowledgeService(KnowledgeUtils):
                         items: list[FileChunk] = []
                         base_idx = (eff_page - 1) * eff_limit
                         for idx, ch in enumerate(raw_chunks):
+                            raw_pos = ch.get("positions")
+                            first_pos = raw_pos[0] if isinstance(raw_pos, list) and raw_pos else None
+                            page_num = first_pos[0] if isinstance(first_pos, (list, tuple)) and first_pos else 1
                             items.append(
                                 FileChunk(
                                     text=ch.get("content") or ch.get("content_with_weight") or "",
@@ -2784,11 +2787,7 @@ class KnowledgeService(KnowledgeUtils):
                                         "source": f_name,
                                         "knowledge_id": knowledge_id,
                                         "bbox": "",
-                                        "page": (
-                                            ch.get("positions")[0][0]
-                                            if ch.get("positions") and ch["positions"][0]
-                                            else 1
-                                        ),
+                                        "page": page_num,
                                     },
                                     parse_type=f_info.parse_type if f_info else None,
                                 )
@@ -2807,7 +2806,7 @@ class KnowledgeService(KnowledgeUtils):
                             fm.ragflow_document_id,
                             keywords=keyword or "",
                             page=1,
-                            page_size=max(1, eff_limit if keyword else min(max(doc_total if False else 100, eff_limit), 200)),
+                            page_size=max(1, min(eff_limit if keyword else max(100, eff_limit), 100)),
                         )
                         f_info = file_map.get(fm.bisheng_file_id)
                         f_name = f_info.file_name if f_info else ""

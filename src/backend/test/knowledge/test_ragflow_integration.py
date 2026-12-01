@@ -65,10 +65,14 @@ class TestRAGFlowClientLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(infer_ragflow_parser_id("员工手册.pdf"), "naive")
 
         self.assertEqual(normalize_ragflow_run_state("DONE"), "DONE")
+        self.assertEqual(normalize_ragflow_run_state("COMPLETED"), "DONE")
         self.assertEqual(normalize_ragflow_run_state("3"), "DONE")
         self.assertEqual(normalize_ragflow_run_state("RUNNING"), "RUNNING")
+        self.assertEqual(normalize_ragflow_run_state("SCHEDULED"), "RUNNING")
         self.assertEqual(normalize_ragflow_run_state("1"), "RUNNING")
         self.assertEqual(normalize_ragflow_run_state("FAIL"), "FAIL")
+        self.assertEqual(normalize_ragflow_run_state("FAILED"), "FAIL")
+        self.assertEqual(normalize_ragflow_run_state("STOPPED"), "FAIL")
         self.assertEqual(normalize_ragflow_run_state("CANCEL"), "FAIL")
         self.assertEqual(normalize_ragflow_run_state("4"), "FAIL")
 
@@ -219,6 +223,114 @@ class TestRAGFlowClientLifecycle(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(requests_log[-2], ("DELETE", "/api/v1/datasets/ds_new_01/documents", {"ids": ["doc_new_99"]}))
         self.assertEqual(requests_log[-1], ("DELETE", "/api/v1/datasets", {"ids": ["ds_new_01"]}))
+
+    async def test_ragflow_v1_0_compatibility_create_patch_poll_and_pagination(self):
+        """Verify RAGFlow 1.0 Go API compatibility: parse_type retry, PATCH routes, ingestion_status, page_size<=100."""
+        seen: list[tuple[str, str, dict | None]] = []
+        poll_step = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            method = request.method
+            if method == "POST" and path == "/api/v1/datasets":
+                body = json.loads(request.content.decode())
+                seen.append((method, path, body))
+                if "parse_type" not in body:
+                    return httpx.Response(200, json={"code": 102, "message": "parse_type is required"})
+                return httpx.Response(200, json={"code": 0, "data": {"id": "ds_v1_01"}})
+            if method == "PATCH" and path == "/api/v1/datasets/ds_v1_01/documents/doc_v1_01":
+                body = json.loads(request.content.decode())
+                seen.append((method, path, body))
+                return httpx.Response(200, json={"code": 0, "data": {"id": "doc_v1_01"}})
+            if method == "GET" and path == "/api/v1/datasets/ds_v1_01/documents":
+                poll_step["n"] += 1
+                if poll_step["n"] == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "code": 0,
+                            "data": {
+                                "docs": [
+                                    {
+                                        "id": "doc_v1_01",
+                                        "ingestion_status": "RUNNING",
+                                        "chunk_count": 0,
+                                        "latest_ingestion_event": {"message": "Tokenizer Done"},
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "docs": [
+                                {
+                                    "id": "doc_v1_01",
+                                    "ingestion_status": "COMPLETED",
+                                    "chunk_count": 5,
+                                    "latest_ingestion_event": {"message": "Task completed."},
+                                }
+                            ]
+                        },
+                    },
+                )
+            if method == "GET" and path == "/api/v1/datasets/ds_v1_01/documents/doc_v1_01/chunks":
+                page_size = int(request.url.params.get("page_size", "0"))
+                seen.append((method, path, {"page_size": page_size}))
+                if page_size > 100:
+                    return httpx.Response(400, json={"code": 101, "message": "page_size exceeds 100"})
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"chunks": [{"id": "chk_v1", "content": "hi", "positions": [""]}], "total": 1}},
+                )
+            if method == "PATCH" and path == "/api/v1/datasets/ds_v1_01/documents/doc_v1_01/chunks/chk_v1":
+                body = json.loads(request.content.decode())
+                seen.append((method, path, body))
+                return httpx.Response(200, json={"code": 0, "message": "chunk updated successfully"})
+            return httpx.Response(404, json={"code": 404, "message": "Not Found"})
+
+        transport = httpx.MockTransport(handler)
+        orig_sync = httpx.Client
+        orig_async = httpx.AsyncClient
+        with (
+            patch("httpx.Client", side_effect=lambda **kw: orig_sync(transport=transport, **kw)),
+            patch("httpx.AsyncClient", side_effect=lambda **kw: orig_async(transport=transport, **kw)),
+        ):
+            client = RAGFlowClient()
+            ds_sync = client.create_dataset_sync("bs_v1_sync", chunk_method="naive")
+            self.assertEqual(ds_sync, "ds_v1_01")
+            ds_async = await client.acreate_dataset("bs_v1_async")
+            self.assertEqual(ds_async, "ds_v1_01")
+
+            client.update_document_parser_sync("ds_v1_01", "doc_v1_01", "table")
+
+            s1 = client.get_document_status_sync("ds_v1_01", "doc_v1_01")
+            self.assertEqual(s1["state"], "RUNNING")
+            self.assertEqual(s1["progress_msg"], "Tokenizer Done")
+            s2 = client.get_document_status_sync("ds_v1_01", "doc_v1_01")
+            self.assertEqual(s2["state"], "DONE")
+            self.assertEqual(s2["chunk_count"], 5)
+
+            chunks, total = client.list_chunks_sync("ds_v1_01", "doc_v1_01", page=1, page_size=200)
+            self.assertEqual(total, 1)
+            docs = client._chunks_to_documents(chunks)
+            self.assertEqual(docs[0][0].metadata["page"], 1)
+
+            client.update_chunk_sync("ds_v1_01", "doc_v1_01", "chk_v1", "updated text")
+
+        self.assertEqual(
+            seen[1],
+            ("POST", "/api/v1/datasets", {"name": "bs_v1_sync", "parse_type": 1, "parser_id": "general"}),
+        )
+        self.assertIn(("PATCH", "/api/v1/datasets/ds_v1_01/documents/doc_v1_01", {"chunk_method": "table"}), seen)
+        self.assertIn(("GET", "/api/v1/datasets/ds_v1_01/documents/doc_v1_01/chunks", {"page_size": 100}), seen)
+        self.assertIn(
+            ("PATCH", "/api/v1/datasets/ds_v1_01/documents/doc_v1_01/chunks/chk_v1", {"content": "updated text"}),
+            seen,
+        )
 
 
 class TestMultiUserPermissionWhitelistIsolation(unittest.IsolatedAsyncioTestCase):
